@@ -1,0 +1,10 @@
+certsentinel-env/
+__pycache__/
+*.pyc
+.vscode/
+
+data/raw/*
+data/processed/*
+data/models/*
+
+.env
