@@ -24,7 +24,33 @@ def extract_domain(url):
     except Exception:
         return None
 
-
+def fetch_phishstats():
+    log.info("Fetching PhishStats...")
+    urls = [
+        "https://phishstats.info/phish_score.csv",
+        "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt",
+        "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-links-ACTIVE.txt",
+    ]
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=30)
+            r.raise_for_status()
+            domains = []
+            for line in r.text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                domain = extract_domain(line) or line.lower()
+                if domain:
+                    domains.append(domain.lower())
+            if domains:
+                log.info(f"PhishStats/fallback: {len(domains)} domains from {url}")
+                return pd.DataFrame({
+                    "domain": domains, "label": 1, "source": "phishstats"
+                })
+        except Exception as e:
+            log.warning(f"PhishStats {url} failed: {e}")
+    raise RuntimeError("All PhishStats sources failed")
 def fetch_openphish():
     log.info("Fetching OpenPhish...")
 
@@ -171,6 +197,7 @@ def build_dataset():
     for fn in [
         fetch_openphish,
         fetch_urlhaus,
+        fetch_phishstats,
         fetch_benign_domains
     ]:
         try:

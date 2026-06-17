@@ -1,0 +1,444 @@
+# features/feature_builder.py
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# TLD risk table  (0.0 = low risk, 1.0 = high risk)
+# Source: APWG eCrime + Spamhaus TLD abuse data
+# ---------------------------------------------------------------------------
+
+TLD_RISK: dict[str, float] = {
+    # High-risk
+    "tk": 1.0, "ml": 1.0, "ga": 1.0, "cf": 1.0, "gq": 1.0,
+    "pw": 1.0, "xyz": 0.9, "top": 0.9, "club": 0.85, "online": 0.85,
+    "site": 0.85, "icu": 0.85, "live": 0.8, "shop": 0.8, "store": 0.8,
+    "info": 0.75, "biz": 0.75, "mobi": 0.75, "ru": 0.7, "cn": 0.65,
+    # Medium-risk
+    "net": 0.4, "org": 0.35, "co": 0.4,
+    # Low-risk
+    "com": 0.15, "edu": 0.05, "gov": 0.01, "mil": 0.01,
+    "uk": 0.1, "de": 0.1, "fr": 0.1, "jp": 0.1, "au": 0.1,
+    "io": 0.3, "app": 0.2, "dev": 0.2,
+}
+
+# ---------------------------------------------------------------------------
+# Registrar risk (0.0 = reputable, 1.0 = bulk-phishing registrar)
+# ---------------------------------------------------------------------------
+
+REGISTRAR_RISK: dict[str, float] = {
+    "namecheap":    0.6,
+    "namesilo":     0.5,
+    "reg.ru":       0.7,
+    "nicenic":      0.75,
+    "eranet":       0.8,
+    "alibaba":      0.5,
+    "godaddy":      0.2,
+    "cloudflare":   0.1,
+    "markmonitor":  0.0,
+    "csr":          0.0,
+}
+
+# ---------------------------------------------------------------------------
+# Country risk
+# ---------------------------------------------------------------------------
+
+COUNTRY_RISK: dict[str, float] = {
+    "CN": 0.7, "RU": 0.75, "UA": 0.5, "NG": 0.65,
+    "BR": 0.4, "IN": 0.3, "US": 0.1, "GB": 0.1,
+    "DE": 0.1, "FR": 0.1, "AU": 0.1,
+}
+
+# ---------------------------------------------------------------------------
+# Brand keyword list (top targeted brands)
+# ---------------------------------------------------------------------------
+
+BRAND_KEYWORDS: list[str] = [
+    "paypal", "amazon", "google", "microsoft", "apple", "netflix",
+    "facebook", "instagram", "twitter", "linkedin", "dropbox",
+    "bankofamerica", "chase", "wellsfargo", "citibank", "hsbc",
+    "dhl", "fedex", "ups", "usps", "docusign", "zoom", "office365",
+    "outlook", "onedrive", "sharepoint", "icloud", "itunes",
+    "ebay", "walmart", "bestbuy", "target", "coinbase", "binance",
+    "metamask", "blockchain", "crypto", "nft", "defi",
+]
+
+# ---------------------------------------------------------------------------
+# Char substitution patterns (typosquat signals)
+# ---------------------------------------------------------------------------
+
+_SUBSTITUTIONS: list[tuple[str, str]] = [
+    ("0", "o"), ("1", "l"), ("1", "i"), ("5", "s"),
+    ("3", "e"), ("4", "a"), ("@", "a"), ("rn", "m"),
+    ("vv", "w"), ("cl", "d"), ("cj", "g"),
+]
+
+# ---------------------------------------------------------------------------
+# Unicode confusable detection
+# ---------------------------------------------------------------------------
+
+def _has_homograph(domain: str) -> bool:
+    """Detect IDN homograph: non-ASCII chars that look like ASCII."""
+    for ch in domain:
+        if ord(ch) > 127:
+            name = unicodedata.name(ch, "")
+            # Cyrillic, Greek, Armenian chars that confuse visually
+            if any(script in name for script in
+                   ["CYRILLIC", "GREEK", "ARMENIAN", "LATIN SMALL LETTER"]):
+                return True
+    return False
+
+# ---------------------------------------------------------------------------
+# Feature dataclass
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FeatureVector:
+    """
+    32-feature vector per domain.
+    Lexical (12) + Cert metadata (8) + Infra/enrichment (7) + Graph (5)
+    """
+
+    # --- Lexical (12) ---
+    edit_distance: float = 0.0           # Levenshtein to nearest brand
+    char_substitution_count: int = 0     # typosquat char swaps
+    entropy: float = 0.0                 # Shannon entropy
+    digit_ratio: float = 0.0             # digits / total chars
+    subdomain_depth: int = 0             # number of labels - 2
+    tld_risk_score: float = 0.0          # from TLD_RISK table
+    domain_length: int = 0               # total char count
+    hyphen_count: int = 0                # hyphens in domain
+    brand_keyword_present: bool = False  # known brand substring
+    lookalike_score: float = 0.0         # IDN homograph flag
+    vowel_ratio: float = 0.0             # vowels / total chars
+    repetition_score: float = 0.0        # bigram repetition
+
+    # --- Certificate metadata (8) ---
+    issuer_is_letsencrypt: bool = False
+    validity_days: int = 0
+    san_count: int = 0
+    wildcard_present: bool = False
+    cert_reuse_count: int = 0            # populated later by graph layer
+    hours_since_issuance: float = 0.0   # 0.0 = just issued
+    issuer_diversity_score: float = 0.0  # populated later
+    cert_transparency_log_count: int = 1 # default 1
+
+    # --- Infrastructure / enrichment (7) ---
+    domain_age_hours: float = -1.0       # -1 = unknown
+    asn_rep_score: float = 0.0
+    historical_ip_count: int = 0
+    registrant_country_risk: float = 0.0
+    registrar_risk_score: float = 0.0
+    ip_diversity: int = 0
+    first_seen_days_ago: float = -1.0    # -1 = unknown
+
+    # --- Graph-derived (5) ---
+    ns_degree: int = 0
+    shared_ip_count: int = 0
+    cert_reuse_partner_count: int = 0
+    graph_component_size: int = 1
+    asn_domain_count: int = 0
+
+    def to_dict(self) -> dict:
+        d = self.__dict__.copy()
+        # Convert bools to int for XGBoost
+        for k, v in d.items():
+            if isinstance(v, bool):
+                d[k] = int(v)
+        return d
+
+    def to_list(self) -> list:
+        return list(self.to_dict().values())
+
+    @staticmethod
+    def feature_names() -> list[str]:
+        return list(FeatureVector(domain_length=0).__dict__.keys())
+
+
+# ---------------------------------------------------------------------------
+# Core lexical feature functions
+# ---------------------------------------------------------------------------
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    freq = {}
+    for c in s:
+        freq[c] = freq.get(c, 0) + 1
+    n = len(s)
+    return -sum((f / n) * math.log2(f / n) for f in freq.values())
+
+
+def _char_substitution_count(domain: str) -> int:
+    count = 0
+    for fake, real in _SUBSTITUTIONS:
+        count += domain.count(fake)
+    return count
+
+
+def _levenshtein(a: str, b: str) -> int:
+    """Pure-Python Levenshtein distance (fallback if library missing)."""
+    if len(a) < len(b):
+        return _levenshtein(b, a)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a):
+        curr = [i + 1]
+        for j, cb in enumerate(b):
+            curr.append(min(prev[j + 1] + 1,
+                            curr[j] + 1,
+                            prev[j] + (ca != cb)))
+        prev = curr
+    return prev[-1]
+
+def _nearest_brand_distance(domain: str) -> tuple[float, str]:
+    """Return (min_edit_distance, nearest_brand)."""
+    parts = domain.split(".")
+    # SLD = second to last label
+    sld = parts[-2] if len(parts) >= 2 else parts[0]
+    # Also check each hyphen-separated token inside SLD
+    tokens = [sld] + sld.split("-")
+    
+    best_dist = float("inf")
+    best_brand = ""
+    for token in tokens:
+        for brand in BRAND_KEYWORDS:
+            try:
+                import Levenshtein
+                d = Levenshtein.distance(token, brand)
+            except ImportError:
+                d = _levenshtein(token, brand)
+            if d < best_dist:
+                best_dist = d
+                best_brand = brand
+    return float(best_dist), best_brand
+
+
+def _repetition_score(domain: str) -> float:
+    """Bigram repetition: fraction of repeated bigrams."""
+    clean = domain.replace(".", "").replace("-", "")
+    if len(clean) < 2:
+        return 0.0
+    bigrams = [clean[i:i+2] for i in range(len(clean) - 1)]
+    if not bigrams:
+        return 0.0
+    unique = len(set(bigrams))
+    return 1.0 - (unique / len(bigrams))
+
+
+def _vowel_ratio(domain: str) -> float:
+    clean = domain.replace(".", "").replace("-", "")
+    if not clean:
+        return 0.0
+    vowels = sum(1 for c in clean if c in "aeiou")
+    return vowels / len(clean)
+
+
+# ---------------------------------------------------------------------------
+# Main builder
+# ---------------------------------------------------------------------------
+
+def build_features(
+    domain: str,
+    parsed_cert=None,          # ParsedCert from x509_parser (optional)
+    enrichment: dict = None,   # output from enrichment modules (optional)
+    graph_features: dict = None,  # output from graph layer (optional)
+) -> FeatureVector:
+    """
+    Build a FeatureVector from a domain string + optional enrichment.
+
+    Works in three modes:
+      1. domain only         → lexical features only (12/32)
+      2. domain + parsed_cert → lexical + cert features (20/32)
+      3. all inputs          → full 32 features
+    """
+
+    enrichment = enrichment or {}
+    graph_features = graph_features or {}
+
+    fv = FeatureVector()
+
+    # ------------------------------------------------------------------ #
+    # Lexical features
+    # ------------------------------------------------------------------ #
+
+    clean = domain.lower().strip()
+    core = clean.split(".")[0] if "." in clean else clean  # first label
+
+    fv.domain_length = len(clean)
+    fv.entropy = _shannon_entropy(clean.replace(".", ""))
+    fv.digit_ratio = sum(c.isdigit() for c in clean) / max(len(clean), 1)
+    fv.hyphen_count = clean.count("-")
+    fv.vowel_ratio = _vowel_ratio(clean)
+    fv.repetition_score = _repetition_score(clean)
+    fv.char_substitution_count = _char_substitution_count(clean)
+
+    # Subdomain depth = labels - 2  (sld + tld = 2)
+    labels = clean.split(".")
+    fv.subdomain_depth = max(0, len(labels) - 2)
+
+    # TLD risk
+    tld = labels[-1] if labels else ""
+    fv.tld_risk_score = TLD_RISK.get(tld, 0.3)
+
+    # Brand proximity
+    edit_dist, nearest_brand = _nearest_brand_distance(clean)
+    fv.edit_distance = edit_dist
+    fv.brand_keyword_present = any(b in clean for b in BRAND_KEYWORDS)
+
+    # Lookalike / homograph
+    fv.lookalike_score = 1.0 if _has_homograph(clean) else 0.0
+
+    # ------------------------------------------------------------------ #
+    # Certificate metadata features
+    # ------------------------------------------------------------------ #
+
+    if parsed_cert is not None:
+        issuer = (parsed_cert.issuer_cn or "").lower()
+        fv.issuer_is_letsencrypt = (
+            "let's encrypt" in issuer or
+            "letsencrypt" in issuer or
+            "e1" in issuer or "r3" in issuer or "r10" in issuer
+        )
+        fv.validity_days = parsed_cert.validity_days or 0
+        fv.san_count = parsed_cert.san_count or 1
+        fv.wildcard_present = parsed_cert.wildcard
+
+        if parsed_cert.not_before:
+            from datetime import datetime, timezone
+            now = datetime.now(tz=timezone.utc)
+            delta = now - parsed_cert.not_before
+            fv.hours_since_issuance = delta.total_seconds() / 3600
+    else:
+        # Static mode defaults — cert from Let's Encrypt assumed
+        fv.issuer_is_letsencrypt = True
+        fv.validity_days = 90
+        fv.san_count = 1
+        fv.wildcard_present = False
+
+    # ------------------------------------------------------------------ #
+    # Infrastructure / enrichment features
+    # ------------------------------------------------------------------ #
+
+    fv.domain_age_hours = float(
+        enrichment.get("domain_age_hours", -1.0)
+    )
+    fv.asn_rep_score = float(
+        enrichment.get("asn_rep_score", 0.0)
+    )
+    fv.historical_ip_count = int(
+        enrichment.get("historical_ip_count", 0)
+    )
+    fv.ip_diversity = int(
+        enrichment.get("ip_diversity", 0)
+    )
+    fv.first_seen_days_ago = float(
+        enrichment.get("first_seen_days_ago", -1.0)
+    )
+
+    country = enrichment.get("registrant_country", "")
+    fv.registrant_country_risk = COUNTRY_RISK.get(
+        str(country).upper(), 0.3
+    )
+
+    registrar = enrichment.get("registrar", "").lower()
+    fv.registrar_risk_score = 0.3  # default unknown
+    for reg_key, risk in REGISTRAR_RISK.items():
+        if reg_key in registrar:
+            fv.registrar_risk_score = risk
+            break
+
+    # ------------------------------------------------------------------ #
+    # Graph-derived features
+    # ------------------------------------------------------------------ #
+
+    fv.ns_degree = int(graph_features.get("ns_degree", 0))
+    fv.shared_ip_count = int(graph_features.get("shared_ip_count", 0))
+    fv.cert_reuse_partner_count = int(
+        graph_features.get("cert_reuse_partner_count", 0)
+    )
+    fv.graph_component_size = int(
+        graph_features.get("graph_component_size", 1)
+    )
+    fv.asn_domain_count = int(
+        graph_features.get("asn_domain_count", 0)
+    )
+
+    return fv
+
+
+# ---------------------------------------------------------------------------
+# Batch builder — operates on domains_balanced.csv
+# ---------------------------------------------------------------------------
+
+def build_feature_matrix(csv_path: str) -> tuple:
+    """
+    Read domains_balanced.csv → build feature matrix X + label vector y.
+    Returns (X: list[dict], y: list[int], domains: list[str])
+    """
+    import pandas as pd
+    from parsing.x509_parser import parse_csv_row
+
+    df = pd.read_csv(csv_path)
+    X, y, domains = [], [], []
+
+    for _, row in df.iterrows():
+        domain = str(row["domain"])
+        label = int(row["label"])
+
+        parsed = parse_csv_row(dict(row))
+        if parsed is None:
+            continue
+
+        fv = build_features(domain=domain, parsed_cert=parsed)
+        X.append(fv.to_dict())
+        y.append(label)
+        domains.append(domain)
+
+    return X, y, domains
+
+
+# ---------------------------------------------------------------------------
+# Smoke test
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import sys
+    import os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+    from parsing.x509_parser import parse_domain_string
+
+    test_cases = [
+        ("paypa1-secure-login.xyz",   1),
+        ("login.microsoftonline.com", 0),
+        ("amazon-verify-account.tk",  1),
+        ("google.com",                0),
+        ("secure-appleid.apple.com.verify-login.ru", 1),
+    ]
+
+    print(f"{'Domain':<45} {'Label':>5}  {'entropy':>7}  {'edit_dist':>9}  "
+          f"{'tld_risk':>8}  {'brand':>5}  {'depth':>5}  {'subst':>5}")
+    print("-" * 105)
+
+    for domain, label in test_cases:
+        parsed = parse_domain_string(domain)
+        fv = build_features(domain=domain, parsed_cert=parsed)
+        print(
+            f"{domain:<45} {label:>5}  "
+            f"{fv.entropy:>7.3f}  "
+            f"{fv.edit_distance:>9.0f}  "
+            f"{fv.tld_risk_score:>8.2f}  "
+            f"{int(fv.brand_keyword_present):>5}  "
+            f"{fv.subdomain_depth:>5}  "
+            f"{fv.char_substitution_count:>5}"
+        )
+
+    print(f"\nTotal features: {len(FeatureVector.feature_names())}")
+    print(f"Feature names: {FeatureVector.feature_names()}")
