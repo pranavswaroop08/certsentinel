@@ -238,7 +238,7 @@ def build_dataset():
         exist_ok=True
     )
 
-    combined.to_csv(
+    combined.drop(columns=["source"], errors="ignore").to_csv(
         raw_output,
         index=False
     )
@@ -304,7 +304,7 @@ def build_dataset():
         "domains_balanced.csv"
     )
 
-    combined_balanced.to_csv(
+    combined_balanced.drop(columns=["source"], errors="ignore").to_csv(
         balanced_output,
         index=False
     )
