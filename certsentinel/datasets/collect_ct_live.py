@@ -33,6 +33,10 @@ from cryptography.x509.oid import NameOID
 # ── PATHS ─────────────────────────────────────────────────────────────────
 BASE_DIR   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_CSV = os.path.join(BASE_DIR, "data", "raw", "ct_live_domains.csv")
+OUTPUT_FEATURES_CSV = os.path.join(BASE_DIR, "data", "raw", "ct_live_features.csv")
+
+sys.path.insert(0, BASE_DIR)
+from features.feature_builder import build_features, FeatureVector
 
 # ── CT LOGS ───────────────────────────────────────────────────────────────
 CT_LOGS = [
@@ -133,6 +137,8 @@ print_lock       = threading.Lock()
 stats_lock       = threading.Lock()
 fout             = None
 writer           = None
+fout_features    = None
+writer_features  = None
 
 # ── COUNTERS ──────────────────────────────────────────────────────────────
 total_seen       = 0
@@ -417,6 +423,31 @@ def _flush_sqs():
     _sqs.put_batch(batch)
 
 
+class LiveCert:
+    def __init__(self, meta: dict):
+        self.issuer_cn = meta.get("cert_issuer", "Unknown")
+        self.validity_days = int(meta.get("validity_days", 0))
+        self.san_count = int(meta.get("san_count", 0))
+        self.wildcard_present = meta.get("wildcard_present", False)
+        self.wildcard = self.wildcard_present
+        self.not_before = None
+        self.not_after = None
+        
+        nb_str = meta.get("not_before")
+        if nb_str:
+            try:
+                self.not_before = datetime.strptime(nb_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            except Exception:
+                pass
+                
+        na_str = meta.get("not_after")
+        if na_str:
+            try:
+                self.not_after = datetime.strptime(na_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            except Exception:
+                pass
+
+
 def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
     global total
     total += 1
@@ -436,11 +467,30 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
         "is_letsencrypt":   meta["is_letsencrypt"],
     }
 
+    # Build features in real-time
+    try:
+        cert_obj = LiveCert(meta)
+        fv = build_features(
+            domain=domain,
+            parsed_cert=cert_obj,
+            enrichment={},
+            graph_features={}
+        )
+        feat_dict = fv.to_dict()
+        feat_dict["domain"] = domain
+    except Exception as exc:
+        with print_lock:
+            print(f"{RED}[FEAT_ERR]{RST} Failed to extract features for {domain}: {exc}")
+        feat_dict = None
+
     with csv_lock:
         if not running:
             return
         writer.writerow(row)
         fout.flush()
+        if feat_dict and writer_features:
+            writer_features.writerow(feat_dict)
+            fout_features.flush()
 
     if ENABLE_SQS:
         with _sqs_buf_lock:
@@ -559,11 +609,13 @@ def stop_handler(sig, frame):
 
     if fout:
         fout.close()
+    if fout_features:
+        fout_features.close()
     sys.exit(0)
 
 
 def run():
-    global writer, fout
+    global writer, fout, writer_features, fout_features
 
     os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
     file_exists = os.path.exists(OUTPUT_CSV)
@@ -571,6 +623,13 @@ def run():
     writer = csv.DictWriter(fout, fieldnames=CSV_FIELDS)
     if not file_exists:
         writer.writeheader()
+
+    features_exist = os.path.exists(OUTPUT_FEATURES_CSV)
+    fout_features   = open(OUTPUT_FEATURES_CSV, "a", newline="", encoding="utf-8")
+    feature_fields  = ["domain"] + FeatureVector.feature_names()
+    writer_features = csv.DictWriter(fout_features, fieldnames=feature_fields)
+    if not features_exist:
+        writer_features.writeheader()
 
     signal.signal(signal.SIGINT, stop_handler)
 
