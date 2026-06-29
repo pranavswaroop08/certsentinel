@@ -22,16 +22,13 @@ import struct
 import sys
 import threading
 import time
-from pathlib import Path
 from datetime import datetime, timezone
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 import certifi
 import requests
-from parsing.x509_parser import parse_certificate
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+from cryptography.x509.oid import NameOID
 
 # ── PATHS ─────────────────────────────────────────────────────────────────
 BASE_DIR   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -119,36 +116,12 @@ CSV_FIELDS = [
     "ct_source",        # operator, e.g. "Google" / "Cloudflare"
     "cert_issuer",      # CN of issuing CA
     "cert_serial",      # certificate serial number
-    "fingerprint_sha256", # SHA-256 certificate fingerprint
-    "fingerprint_sha1", # SHA-1 certificate fingerprint
-    "version",          # X.509 version
     "not_before",       # cert validity start (UTC)
     "not_after",        # cert validity end   (UTC)
     "validity_days",    # not_after - not_before in days
     "san_count",        # total SAN entries in the certificate
     "wildcard_present", # True if any SAN is a wildcard (*.example.com)
     "is_letsencrypt",   # True if issuer is Let's Encrypt
-    "subject_dn",       # full subject distinguished name
-    "subject_cn",       # subject common name
-    "subject_org",      # subject organization
-    "subject_ou",       # subject organizational unit
-    "subject_country",  # subject country
-    "subject_state",    # subject state/province
-    "subject_locality", # subject locality
-    "issuer_dn",        # full issuer distinguished name
-    "issuer_cn",        # issuer common name
-    "issuer_org",       # issuer organization
-    "issuer_ou",        # issuer organizational unit
-    "issuer_country",   # issuer country
-    "issuer_state",     # issuer state/province
-    "issuer_locality",  # issuer locality
-    "public_key_algorithm",   # public key algorithm
-    "public_key_size",        # public key size
-    "public_key_curve",       # EC curve name if present
-    "signature_algorithm",    # signature algorithm label
-    "signature_hash_algorithm", # signature hash algorithm
-    "is_ca",            # basic constraints CA flag
-    "path_length",      # basic constraints path length
 ]
 
 # ── SHARED STATE ──────────────────────────────────────────────────────────
@@ -169,7 +142,7 @@ filtered_san     = 0
 kept             = 0
 
 # ── DEDUPLICATION ─────────────────────────────────────────────────────────
-_seen_fingerprints = set()
+_seen_serials    = set()
 _seen_lock       = threading.Lock()
 
 # ── SQS INTEGRATION ────────────────────────────────────────────────────────
@@ -312,6 +285,123 @@ def cert_der_from_entry(entry: dict) -> bytes | None:
     return None
 
 
+def parse_cert(entry: dict) -> dict | None:
+    """
+    Parse one CT log entry.
+    Returns a dict with cert metadata + cleaned list of domains,
+    or None if the entry should be skipped.
+    """
+    global total_seen, filtered_san, filtered_suffix, filtered_keyword, kept
+
+    der = cert_der_from_entry(entry)
+    if not der:
+        return None
+
+    try:
+        cert = x509.load_der_x509_certificate(der, default_backend())
+    except Exception:
+        return None
+
+    # ── Issuer CN ─────────────────────────────────────────────────────────
+    try:
+        issuer_cn = cert.issuer.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    except Exception:
+        issuer_cn = "Unknown"
+
+    # ── Validity dates (handle both tz-aware and tz-naive cryptography versions) ──
+    try:
+        not_before = cert.not_valid_before_utc
+        not_after  = cert.not_valid_after_utc
+    except AttributeError:
+        nb = cert.not_valid_before
+        na = cert.not_valid_after
+        not_before = nb if nb.tzinfo else nb.replace(tzinfo=timezone.utc)
+        not_after  = na if na.tzinfo else na.replace(tzinfo=timezone.utc)
+
+    validity_days = (not_after - not_before).days
+    cert_serial   = str(cert.serial_number)
+
+    # Deduplicate: if already seen this cert_serial, skip it immediately!
+    key = cert_serial
+    with _seen_lock:
+        if key in _seen_serials:
+            return None
+        _seen_serials.add(key)
+
+    # ── SANs ──────────────────────────────────────────────────────────────
+    try:
+        san_ext    = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        raw_names  = [n.value for n in san_ext.value if isinstance(n, x509.DNSName)]
+        san_count  = len(raw_names)
+    except x509.ExtensionNotFound:
+        # Fall back to CN
+        raw_names = [a.value for a in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+        san_count = len(raw_names)
+
+    if san_count >= 50:
+        with stats_lock:
+            for raw in raw_names:
+                if isinstance(raw, str):
+                    cleaned = raw.lower().lstrip("*.").strip()
+                    if cleaned and looks_valid(cleaned):
+                        total_seen += 1
+                        filtered_san += 1
+        return None
+
+    wildcard_present = any(str(n).startswith("*") for n in raw_names)
+    is_letsencrypt   = (
+        "let's encrypt" in issuer_cn.lower()
+        or "letsencrypt" in issuer_cn.lower()
+        or "e1" == issuer_cn.strip()
+        or "r3" == issuer_cn.strip()
+        or "r10" == issuer_cn.strip()
+        or "r11" == issuer_cn.strip()
+    )
+
+    # ── Clean domains ─────────────────────────────────────────────────────
+    clean_domains = []
+    temp_seen = 0
+    temp_suffix = 0
+    temp_keyword = 0
+    temp_kept = 0
+
+    for raw in raw_names:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.lower().lstrip("*.").strip()
+        if cleaned and looks_valid(cleaned):
+            temp_seen += 1
+            if any(cleaned.endswith(s) for s in SKIP_SUFFIXES):
+                temp_suffix += 1
+                continue
+            if any(k in cleaned for k in SKIP_KEYWORDS):
+                temp_keyword += 1
+                continue
+            temp_kept += 1
+            clean_domains.append(cleaned)
+
+    with stats_lock:
+        total_seen += temp_seen
+        filtered_suffix += temp_suffix
+        filtered_keyword += temp_keyword
+        kept += temp_kept
+
+    if not clean_domains:
+        return None
+
+    return {
+        "domains":          clean_domains,
+        "cert_issuer":      issuer_cn,
+        "cert_serial":      cert_serial,
+        "not_before":       not_before.strftime("%Y-%m-%d %H:%M:%S"),
+        "not_after":        not_after.strftime("%Y-%m-%d %H:%M:%S"),
+        "validity_days":    validity_days,
+        "san_count":        san_count,
+        "wildcard_present": wildcard_present,
+        "is_letsencrypt":   is_letsencrypt,
+    }
+
+
 # ── EMIT ──────────────────────────────────────────────────────────────────
 
 def truncate(s: str, n: int = 55) -> str:
@@ -338,36 +428,12 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
         "ct_source":        log_source,
         "cert_issuer":      meta["cert_issuer"],
         "cert_serial":      meta["cert_serial"],
-        "fingerprint_sha256": meta["fingerprint_sha256"],
-        "fingerprint_sha1": meta["fingerprint_sha1"],
-        "version":          meta["version"],
         "not_before":       meta["not_before"],
         "not_after":        meta["not_after"],
         "validity_days":    meta["validity_days"],
         "san_count":        meta["san_count"],
         "wildcard_present": meta["wildcard_present"],
         "is_letsencrypt":   meta["is_letsencrypt"],
-        "subject_dn":       meta["subject_dn"],
-        "subject_cn":       meta["subject_cn"],
-        "subject_org":      meta["subject_org"],
-        "subject_ou":       meta["subject_ou"],
-        "subject_country":  meta["subject_country"],
-        "subject_state":    meta["subject_state"],
-        "subject_locality": meta["subject_locality"],
-        "issuer_dn":        meta["issuer_dn"],
-        "issuer_cn":        meta["issuer_cn"],
-        "issuer_org":       meta["issuer_org"],
-        "issuer_ou":        meta["issuer_ou"],
-        "issuer_country":   meta["issuer_country"],
-        "issuer_state":     meta["issuer_state"],
-        "issuer_locality":  meta["issuer_locality"],
-        "public_key_algorithm": meta["public_key_algorithm"],
-        "public_key_size":       meta["public_key_size"],
-        "public_key_curve":      meta["public_key_curve"],
-        "signature_algorithm":   meta["signature_algorithm"],
-        "signature_hash_algorithm": meta["signature_hash_algorithm"],
-        "is_ca":            meta["is_ca"],
-        "path_length":      meta["path_length"],
     }
 
     with csv_lock:
@@ -409,98 +475,14 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
 
 
 def process_entries(entries: list, log_name: str, log_source: str):
-    global total_seen, filtered_san, filtered_suffix, filtered_keyword, kept
-
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for entry in entries:
-        der = cert_der_from_entry(entry)
-        if not der:
+        result = parse_cert(entry)
+        if not result:
             continue
+        for domain in result["domains"]:
+            emit(domain, log_name, log_source, ts, result)
 
-        try:
-            parsed = parse_certificate(der)
-        except Exception as exc:
-            with print_lock:
-                print(f"{RED}[PARSE]{RST} {exc}")
-            continue
-
-        key = parsed.fingerprint_sha256
-        with _seen_lock:
-            if key in _seen_fingerprints:
-                continue
-            _seen_fingerprints.add(key)
-
-        if parsed.san_count >= 50:
-            with stats_lock:
-                for raw_domain in parsed.san_domains:
-                    if isinstance(raw_domain, str):
-                        cleaned = raw_domain.lower().lstrip("*.").strip()
-                        if cleaned and looks_valid(cleaned):
-                            total_seen += 1
-                            filtered_san += 1
-            continue
-
-        meta = {
-            "cert_issuer": parsed.issuer_cn or "Unknown",
-            "cert_serial": parsed.serial_number,
-            "fingerprint_sha256": parsed.fingerprint_sha256,
-            "fingerprint_sha1": parsed.fingerprint_sha1,
-            "version": parsed.version,
-            "not_before": parsed.not_before.strftime("%Y-%m-%d %H:%M:%S"),
-            "not_after": parsed.not_after.strftime("%Y-%m-%d %H:%M:%S"),
-            "validity_days": parsed.validity_days,
-            "san_count": parsed.san_count,
-            "wildcard_present": parsed.wildcard_present,
-            "is_letsencrypt":
-                "let's encrypt" in (parsed.issuer_org or "").lower(),
-            "subject_dn": parsed.subject_dn,
-            "subject_cn": parsed.subject_cn,
-            "subject_org": parsed.subject_org,
-            "subject_ou": parsed.subject_ou,
-            "subject_country": parsed.subject_country,
-            "subject_state": parsed.subject_state,
-            "subject_locality": parsed.subject_locality,
-            "issuer_dn": parsed.issuer_dn,
-            "issuer_cn": parsed.issuer_cn,
-            "issuer_org": parsed.issuer_org,
-            "issuer_ou": parsed.issuer_ou,
-            "issuer_country": parsed.issuer_country,
-            "issuer_state": parsed.issuer_state,
-            "issuer_locality": parsed.issuer_locality,
-            "public_key_algorithm": parsed.public_key_algorithm,
-            "public_key_size": parsed.public_key_size,
-            "public_key_curve": parsed.public_key_curve,
-            "signature_algorithm": parsed.signature_algorithm,
-            "signature_hash_algorithm": parsed.signature_hash_algorithm,
-            "is_ca": parsed.is_ca,
-            "path_length": parsed.path_length,
-        }
-
-        temp_seen = 0
-        temp_suffix = 0
-        temp_keyword = 0
-        temp_kept = 0
-
-        for raw_domain in parsed.san_domains:
-            if not isinstance(raw_domain, str):
-                continue
-            cleaned = raw_domain.lower().lstrip("*.").strip()
-            if cleaned and looks_valid(cleaned):
-                temp_seen += 1
-                if any(cleaned.endswith(s) for s in SKIP_SUFFIXES):
-                    temp_suffix += 1
-                    continue
-                if any(k in cleaned for k in SKIP_KEYWORDS):
-                    temp_keyword += 1
-                    continue
-                temp_kept += 1
-                emit(cleaned, log_name, log_source, ts, meta)
-
-        with stats_lock:
-            total_seen += temp_seen
-            filtered_suffix += temp_suffix
-            filtered_keyword += temp_keyword
-            kept += temp_kept
 
 # ── POLL THREAD ───────────────────────────────────────────────────────────
 

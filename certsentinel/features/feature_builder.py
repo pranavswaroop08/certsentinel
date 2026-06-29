@@ -308,7 +308,7 @@ def build_features(
         )
         fv.validity_days = parsed_cert.validity_days or 0
         fv.san_count = parsed_cert.san_count or 1
-        fv.wildcard_present = parsed_cert.wildcard
+        fv.wildcard_present = getattr(parsed_cert, "wildcard", getattr(parsed_cert, "wildcard_present", False))
 
         if parsed_cert.not_before:
             from datetime import datetime, timezone

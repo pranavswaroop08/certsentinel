@@ -3,8 +3,8 @@ __pycache__/
 *.pyc
 .vscode/
 
-data/raw/*
-data/processed/*
-data/models/*
+certsentinel/data/raw/*
+certsentinel/data/processed/*
+certsentinel/data/models/*
 
 .env
