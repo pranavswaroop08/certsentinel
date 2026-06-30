@@ -30,6 +30,16 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.x509.oid import NameOID
 
+LETSENCRYPT_ISSUER_CNS = {"r3", "r10", "r11", "r12", "r13", "r14", "e1", "e5", "e6", "e7", "e8", "e9"}
+
+def is_letsencrypt_issuer(issuer_cn: str, issuer_org: str = "") -> bool:
+    cn = (issuer_cn or "").strip().lower()
+    org = (issuer_org or "").strip().lower()
+    if "let's encrypt" in org or "letsencrypt" in org:
+        return True
+    return cn in LETSENCRYPT_ISSUER_CNS
+
+
 # ── PATHS ─────────────────────────────────────────────────────────────────
 BASE_DIR   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_CSV = os.path.join(BASE_DIR, "data", "raw", "ct_live_domains.csv")
@@ -37,6 +47,8 @@ OUTPUT_FEATURES_CSV = os.path.join(BASE_DIR, "data", "raw", "ct_live_features.cs
 
 sys.path.insert(0, BASE_DIR)
 from features.feature_builder import build_features, FeatureVector
+from features.runtime_tracker import get_tracker
+from features.enrichment import get_enrichment_provider
 
 # ── CT LOGS ───────────────────────────────────────────────────────────────
 CT_LOGS = [
@@ -148,7 +160,7 @@ filtered_san     = 0
 kept             = 0
 
 # ── DEDUPLICATION ─────────────────────────────────────────────────────────
-_seen_serials    = set()
+_seen_domains    = {}  # domain -> last_seen_timestamp
 _seen_lock       = threading.Lock()
 
 # ── SQS INTEGRATION ────────────────────────────────────────────────────────
@@ -308,11 +320,17 @@ def parse_cert(entry: dict) -> dict | None:
     except Exception:
         return None
 
-    # ── Issuer CN ─────────────────────────────────────────────────────────
+    # ── Issuer CN and Org ──────────────────────────────────────────────────
     try:
         issuer_cn = cert.issuer.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
     except Exception:
         issuer_cn = "Unknown"
+    
+    try:
+        issuer_org = cert.issuer.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)[0].value
+    except Exception:
+        issuer_org = ""
+
 
     # ── Validity dates (handle both tz-aware and tz-naive cryptography versions) ──
     try:
@@ -326,13 +344,6 @@ def parse_cert(entry: dict) -> dict | None:
 
     validity_days = (not_after - not_before).days
     cert_serial   = str(cert.serial_number)
-
-    # Deduplicate: if already seen this cert_serial, skip it immediately!
-    key = cert_serial
-    with _seen_lock:
-        if key in _seen_serials:
-            return None
-        _seen_serials.add(key)
 
     # ── SANs ──────────────────────────────────────────────────────────────
     try:
@@ -355,14 +366,7 @@ def parse_cert(entry: dict) -> dict | None:
         return None
 
     wildcard_present = any(str(n).startswith("*") for n in raw_names)
-    is_letsencrypt   = (
-        "let's encrypt" in issuer_cn.lower()
-        or "letsencrypt" in issuer_cn.lower()
-        or "e1" == issuer_cn.strip()
-        or "r3" == issuer_cn.strip()
-        or "r10" == issuer_cn.strip()
-        or "r11" == issuer_cn.strip()
-    )
+    is_letsencrypt = is_letsencrypt_issuer(issuer_cn, issuer_org)
 
     # ── Clean domains ─────────────────────────────────────────────────────
     clean_domains = []
@@ -467,14 +471,57 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
         "is_letsencrypt":   meta["is_letsencrypt"],
     }
 
-    # Build features in real-time
+    # Get tracker and enrichment provider
+    tracker = get_tracker()
+    enrichment_provider = get_enrichment_provider()
+
+    # Record first seen in tracker (cert already recorded in process_entries)
+    tracker.record_first_seen(domain)
+
+    # Build features in real-time with enrichment and tracking
     try:
         cert_obj = LiveCert(meta)
+        cert_obj.cert_serial = meta["cert_serial"]
+
+        # Perform enrichment (lightweight, cached)
+        enrichment_data = {}
+        try:
+            enrich = enrichment_provider.enrich_domain(domain)
+
+            # Record IPs, nameservers, ASN in tracker
+            for ip in enrich.get("ips", []):
+                tracker.record_ip(domain, ip)
+
+            for ns in enrich.get("nameservers", []):
+                tracker.record_ns(domain, ns)
+
+            if enrich.get("asn"):
+                tracker.record_asn(domain, enrich["asn"])
+
+            # Compute enrichment features
+            creation_date = enrich.get("creation_date")
+            if creation_date:
+                age_delta = datetime.now(timezone.utc) - creation_date
+                enrichment_data["domain_age_hours"] = age_delta.total_seconds() / 3600.0
+            else:
+                enrichment_data["domain_age_hours"] = -1.0
+
+            enrichment_data["asn"] = enrich.get("asn")
+            enrichment_data["registrar"] = enrich.get("registrar") or ""
+            enrichment_data["registrant_country"] = enrich.get("country") or ""
+            enrichment_data["nameservers"] = enrich.get("nameservers") or []
+            enrichment_data["current_ip_count"] = len(enrich.get("ips") or [])
+
+        except Exception as e:
+            # Enrichment failed, use defaults
+            pass
+
         fv = build_features(
             domain=domain,
             parsed_cert=cert_obj,
-            enrichment={},
-            graph_features={}
+            enrichment=enrichment_data,
+            graph_features={},
+            tracker=tracker
         )
         feat_dict = fv.to_dict()
         feat_dict["domain"] = domain
@@ -526,11 +573,29 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
 
 def process_entries(entries: list, log_name: str, log_source: str):
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    tracker = get_tracker()
+    now_ts = time.time()
+
     for entry in entries:
         result = parse_cert(entry)
         if not result:
             continue
+
+        cert_serial = result.get("cert_serial", "")
+        issuer_cn = result.get("cert_issuer", "")
+
+        # Record CT log for this cert (even if we've seen it before)
         for domain in result["domains"]:
+            tracker.record_cert(domain, cert_serial, issuer_cn, log_name)
+
+        # Now emit features for each domain (if not seen in the last 24 hours)
+        for domain in result["domains"]:
+            with _seen_lock:
+                last_seen = _seen_domains.get(domain, 0.0)
+                if now_ts - last_seen < 86400:
+                    continue
+                _seen_domains[domain] = now_ts
+
             emit(domain, log_name, log_source, ts, result)
 
 

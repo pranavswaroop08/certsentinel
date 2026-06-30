@@ -100,8 +100,8 @@ def _has_homograph(domain: str) -> bool:
 @dataclass
 class FeatureVector:
     """
-    32-feature vector per domain.
-    Lexical (12) + Cert metadata (8) + Infra/enrichment (7) + Graph (5)
+    31-feature vector per domain.
+    Lexical (12) + Cert metadata (7) + Infra/enrichment (7) + Graph (5)
     """
 
     # --- Lexical (12) ---
@@ -126,15 +126,14 @@ class FeatureVector:
     cert_reuse_count: int = 0            # populated later by graph layer
     hours_since_issuance: float = 0.0   # 0.0 = just issued
     issuer_diversity_score: float = 0.0  # populated later
-    cert_transparency_log_count: int = 1 # default 1
 
     # --- Infrastructure / enrichment (7) ---
     domain_age_hours: float = -1.0       # -1 = unknown
-    asn_rep_score: float = 0.0
-    historical_ip_count: int = 0
+    asn: Optional[int] = None            # Exposed ASN (no reputation fabrication)
+    current_ip_count: int = 0            # Current DNS A record count (not historical)
     registrant_country_risk: float = 0.0
     registrar_risk_score: float = 0.0
-    ip_diversity: int = 0
+    ip_diversity: int = 0                # Runtime observed IP diversity
     first_seen_days_ago: float = -1.0    # -1 = unknown
 
     # --- Graph-derived (5) ---
@@ -249,14 +248,22 @@ def build_features(
     parsed_cert=None,          # ParsedCert from x509_parser (optional)
     enrichment: dict = None,   # output from enrichment modules (optional)
     graph_features: dict = None,  # output from graph layer (optional)
+    tracker=None,              # RuntimeTracker for live collection (optional)
 ) -> FeatureVector:
     """
     Build a FeatureVector from a domain string + optional enrichment.
 
     Works in three modes:
-      1. domain only         → lexical features only (12/32)
-      2. domain + parsed_cert → lexical + cert features (20/32)
-      3. all inputs          → full 32 features
+      1. domain only         → lexical features only (12/31)
+      2. domain + parsed_cert → lexical + cert features (19/31)
+      3. all inputs          → full 31 features
+
+    Args:
+        domain: Domain to extract features from
+        parsed_cert: Certificate object with cert metadata
+        enrichment: Enrichment data (WHOIS, DNS, ASN)
+        graph_features: Pre-computed graph features (offline mode)
+        tracker: RuntimeTracker instance (live collection mode)
     """
 
     enrichment = enrichment or {}
@@ -299,28 +306,38 @@ def build_features(
     # Certificate metadata features
     # ------------------------------------------------------------------ #
 
+    cert_serial = None
     if parsed_cert is not None:
-        issuer = (parsed_cert.issuer_cn or "").lower()
+        issuer_cn = (parsed_cert.issuer_cn or "").strip().lower()
+        issuer_org = getattr(parsed_cert, "issuer_org", "").strip().lower()
+        
+        # Robust LE detection matching LETSENCRYPT_ISSUER_CNS logic
         fv.issuer_is_letsencrypt = (
-            "let's encrypt" in issuer or
-            "letsencrypt" in issuer or
-            "e1" in issuer or "r3" in issuer or "r10" in issuer
+            "let's encrypt" in issuer_org or 
+            "letsencrypt" in issuer_org or
+            issuer_cn in {"r3", "r10", "r11", "r12", "r13", "r14", "e1", "e5", "e6", "e7", "e8", "e9"} or
+            ("let's encrypt" in issuer_cn or "letsencrypt" in issuer_cn)
         )
         fv.validity_days = parsed_cert.validity_days or 0
         fv.san_count = parsed_cert.san_count or 1
         fv.wildcard_present = getattr(parsed_cert, "wildcard", getattr(parsed_cert, "wildcard_present", False))
+        cert_serial = getattr(parsed_cert, "cert_serial", None)
 
         if parsed_cert.not_before:
             from datetime import datetime, timezone
             now = datetime.now(tz=timezone.utc)
             delta = now - parsed_cert.not_before
             fv.hours_since_issuance = delta.total_seconds() / 3600
+
+    # Graph-derived cert features (use tracker if available for live collection)
+    if tracker and cert_serial:
+        fv.cert_reuse_count = tracker.get_cert_reuse_count(cert_serial)
+        fv.cert_reuse_partner_count = tracker.get_cert_reuse_partners(domain, cert_serial)
+        fv.issuer_diversity_score = tracker.get_issuer_diversity_score()
     else:
-        # Static mode defaults — cert from Let's Encrypt assumed
-        fv.issuer_is_letsencrypt = True
-        fv.validity_days = 90
-        fv.san_count = 1
-        fv.wildcard_present = False
+        fv.cert_reuse_count = int(graph_features.get("cert_reuse_count", 0))
+        fv.issuer_diversity_score = float(graph_features.get("issuer_diversity_score", 0.0))
+        fv.cert_reuse_partner_count = int(graph_features.get("cert_reuse_partner_count", 0))
 
     # ------------------------------------------------------------------ #
     # Infrastructure / enrichment features
@@ -329,25 +346,24 @@ def build_features(
     fv.domain_age_hours = float(
         enrichment.get("domain_age_hours", -1.0)
     )
-    fv.asn_rep_score = float(
-        enrichment.get("asn_rep_score", 0.0)
-    )
-    fv.historical_ip_count = int(
-        enrichment.get("historical_ip_count", 0)
-    )
-    fv.ip_diversity = int(
-        enrichment.get("ip_diversity", 0)
-    )
-    fv.first_seen_days_ago = float(
-        enrichment.get("first_seen_days_ago", -1.0)
+    fv.asn = enrichment.get("asn")  # Expose ASN without reputation fabrication
+    fv.current_ip_count = int(
+        enrichment.get("current_ip_count", 0)
     )
 
-    country = enrichment.get("registrant_country", "")
+
+    # First seen (use tracker if available for live collection)
+    if tracker:
+        fv.first_seen_days_ago = tracker.get_first_seen_days_ago(domain)
+    else:
+        fv.first_seen_days_ago = float(enrichment.get("first_seen_days_ago", -1.0))
+
+    country = enrichment.get("registrant_country") or ""
     fv.registrant_country_risk = COUNTRY_RISK.get(
         str(country).upper(), 0.3
     )
 
-    registrar = enrichment.get("registrar", "").lower()
+    registrar = (enrichment.get("registrar") or "").lower()
     fv.registrar_risk_score = 0.3  # default unknown
     for reg_key, risk in REGISTRAR_RISK.items():
         if reg_key in registrar:
@@ -358,17 +374,19 @@ def build_features(
     # Graph-derived features
     # ------------------------------------------------------------------ #
 
-    fv.ns_degree = int(graph_features.get("ns_degree", 0))
-    fv.shared_ip_count = int(graph_features.get("shared_ip_count", 0))
-    fv.cert_reuse_partner_count = int(
-        graph_features.get("cert_reuse_partner_count", 0)
-    )
-    fv.graph_component_size = int(
-        graph_features.get("graph_component_size", 1)
-    )
-    fv.asn_domain_count = int(
-        graph_features.get("asn_domain_count", 0)
-    )
+    # Use tracker for live collection, otherwise use precomputed graph_features
+    if tracker:
+        fv.ip_diversity = tracker.get_ip_diversity(domain)        # ← ADD
+        fv.shared_ip_count = tracker.get_shared_ip_count(domain)
+        fv.asn_domain_count = tracker.get_asn_domain_count(enrichment.get("asn"))
+        fv.ns_degree = tracker.get_ns_degree(domain, enrichment.get("nameservers", []))
+        fv.graph_component_size = tracker.get_graph_component_size(domain)
+    else:
+        fv.ip_diversity = int(enrichment.get("ip_diversity", 0))  # offline fallback, unchanged
+        fv.ns_degree = int(graph_features.get("ns_degree", 0))
+        fv.shared_ip_count = int(graph_features.get("shared_ip_count", 0))
+        fv.graph_component_size = int(graph_features.get("graph_component_size", 1))
+        fv.asn_domain_count = int(graph_features.get("asn_domain_count", 0))
 
     return fv
 

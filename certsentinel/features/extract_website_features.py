@@ -24,7 +24,7 @@ except ImportError as e:
 
 def extract_website_features(url: str, simulate: bool) -> dict:
     """
-    Cleans URL, decomposes it, and extracts the 32 features using 
+    Cleans URL, decomposes it, and extracts the 31 features using 
     the production-ready feature_builder.
     """
     from urllib.parse import urlparse
@@ -97,7 +97,7 @@ def main():
     default_input = os.path.join(REPO_ROOT, "certsentinel", "data", "raw", "websites.csv")
     default_output = os.path.join(REPO_ROOT, "certsentinel", "data", "raw", "websites_features.csv")
 
-    parser = argparse.ArgumentParser(description="Extract 32 production features for websites list.")
+    parser = argparse.ArgumentParser(description="Extract 31 production features for websites list.")
     parser.add_argument("--input", default=default_input, help="Path to input websites CSV/txt list.")
     parser.add_argument("--output", default=default_output, help="Path to output features CSV.")
     parser.add_argument("--simulate", type=str, default="true", help="Whether to simulate cert/network features (true/false).")
@@ -156,7 +156,7 @@ def main():
 
     # Process
     features_list = []
-    print(f"⚙️ Extracting 32 production features (simulate={simulate_bool})...")
+    print(f"⚙️ Extracting 31 production features (simulate={simulate_bool})...")
     for idx, url in enumerate(urls):
         if (idx + 1) % 50 == 0 or idx == 0 or idx == len(urls) - 1:
             print(f"  - Processing website {idx + 1}/{len(urls)}: {url[:50]}...")
