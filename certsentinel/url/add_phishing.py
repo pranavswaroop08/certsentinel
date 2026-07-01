@@ -7,62 +7,76 @@ from urllib.parse import urlparse
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-# Paths
+# Set project paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, ".."))
+sys.path.insert(0, PROJECT_ROOT)
+
+from features.feature_builder import build_features
+from parsing.x509_parser import parse_domain_string
+from features.enrichment import get_enrichment_provider
+
 TARGET_CSV = os.path.join(BASE_DIR, "phishing.csv")
 
-# Standard 17-column format of phishing.csv / benign.csv
-COLUMNS = [
-    "Domain", "Having_@_symbol", "Having_IP", "Path", "Prefix_suffix_separation",
-    "Protocol", "Redirection_//_symbol", "Sub_domains", "URL_Length", "age_domain",
-    "dns_record", "domain_registration_length", "http_tokens", "label",
-    "statistical_report", "tiny_url", "web_traffic"
-]
-
-def clean_and_extract_domain(url_or_domain: str) -> tuple[str, str, str]:
-    """Extract domain, path, and protocol from a URL/domain string."""
+def clean_and_extract_domain(url_or_domain: str) -> str:
+    """Extract domain from a URL/domain string."""
     url_or_domain = url_or_domain.strip()
     if not url_or_domain:
-        return "", "", ""
+        return ""
         
-    # Standardize input to have a protocol for urlparse if it looks like a URL
     parsed = urlparse(url_or_domain)
     if not parsed.scheme:
-        # If no scheme, try parsing with http:// prefix
         parsed = urlparse("http://" + url_or_domain)
         
     domain = parsed.hostname or parsed.path
     if not domain:
         domain = url_or_domain
         
-    # Strip port if any
     if ":" in domain:
         domain = domain.split(":")[0]
         
-    return domain.lower().strip(), parsed.path, parsed.scheme
+    return domain.lower().strip()
 
 def add_domains(inputs: list[str]):
+    provider = get_enrichment_provider()
     new_rows = []
     
     for inp in inputs:
-        domain, path, protocol = clean_and_extract_domain(inp)
+        domain = clean_and_extract_domain(inp)
         if not domain:
             continue
             
-        # Create a new row matching the 17-column format (phishing = 1)
-        row = {col: 0 for col in COLUMNS}
-        row["Domain"] = domain
-        row["Path"] = path if path else "/"
-        row["Protocol"] = protocol if protocol else "http"
-        row["label"] = 1  # Phishing
+        print(f"🔍 Extracting features for: {domain}...")
+        parsed = parse_domain_string(domain)
+        if parsed is None:
+            continue
+            
+        # Get live network/WHOIS enrichment
+        enrichment_data = {}
+        try:
+            enrich = provider.enrich_domain(domain)
+            creation_date = enrich.get("creation_date")
+            if creation_date:
+                from datetime import datetime, timezone
+                age_delta = datetime.now(timezone.utc) - creation_date
+                enrichment_data["domain_age_hours"] = age_delta.total_seconds() / 3600.0
+                
+            enrichment_data["asn"] = enrich.get("asn")
+            enrichment_data["registrar"] = enrich.get("registrar", "")
+            enrichment_data["registrant_country"] = enrich.get("country", "")
+            enrichment_data["nameservers"] = enrich.get("nameservers", [])
+            enrichment_data["ip_diversity"] = len(enrich.get("ips", []))
+            enrichment_data["current_ip_count"] = len(enrich.get("ips", []))
+        except Exception:
+            pass
+
+        # Build the 31-feature vector
+        fv = build_features(domain=domain, parsed_cert=parsed, enrichment=enrichment_data)
         
-        # Basic heuristic values
-        row["URL_Length"] = len(inp)
-        row["Having_@_symbol"] = 1 if "@" in inp else 0
-        row["Redirection_//_symbol"] = 1 if "//" in path else 0
-        row["Sub_domains"] = max(0, domain.count(".") - 1)
-        
-        new_rows.append(row)
+        row_dict = fv.to_dict()
+        row_dict["label"] = 1  # Phishing
+        row_dict["domain"] = domain
+        new_rows.append(row_dict)
         
     if not new_rows:
         print("⚠️ No valid domains/URLs to add.")
@@ -70,6 +84,14 @@ def add_domains(inputs: list[str]):
         
     new_df = pd.DataFrame(new_rows)
     
+    # Ensure correct column ordering: domain, label first, then the 31 features
+    cols = ["domain", "label"] + [c for c in new_df.columns if c not in ["domain", "label"]]
+    new_df = new_df[cols]
+    
+    # Convert 'asn' to numeric to prevent object dtype issues
+    if "asn" in new_df.columns:
+        new_df["asn"] = pd.to_numeric(new_df["asn"], errors="coerce").fillna(-1.0)
+        
     # Append to existing CSV or create new if it doesn't exist
     if os.path.exists(TARGET_CSV):
         # Ensure the file ends with a newline before appending
@@ -110,7 +132,6 @@ def main():
             inputs = [line.strip() for line in f if line.strip()]
         add_domains(inputs)
     else:
-        # Treat args as list of domains/URLs
         add_domains(sys.argv[1:])
 
 if __name__ == "__main__":
