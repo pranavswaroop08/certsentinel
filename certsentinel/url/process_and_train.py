@@ -8,7 +8,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 # Set project paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, ".."))
+PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
 sys.path.insert(0, PROJECT_ROOT)
 
 # Import our helper functions
