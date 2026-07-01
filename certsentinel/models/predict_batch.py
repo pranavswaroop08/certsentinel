@@ -44,6 +44,30 @@ def main():
     domains = df["domain"]
     X = df.drop(columns=["domain"])
 
+    # Ensure 'asn' is numeric to avoid object dtype issues
+    if "asn" in X.columns:
+        X["asn"] = pd.to_numeric(X["asn"], errors="coerce").fillna(-1.0)
+
+    # Dynamically align features to match the trained model's expectations
+    if hasattr(model, "feature_names_in_"):
+        expected_features = list(model.feature_names_in_)
+        # Map known variations
+        mappings = {
+            "asn_rep_score": "asn",
+            "historical_ip_count": "current_ip_count",
+        }
+        for model_feat, live_feat in mappings.items():
+            if model_feat in expected_features and live_feat in X.columns and model_feat not in X.columns:
+                X = X.rename(columns={live_feat: model_feat})
+
+        # Add missing features if any
+        for feat in expected_features:
+            if feat not in X.columns:
+                X[feat] = 1.0 if "log_count" in feat else 0.0
+
+        # Reorder columns to match the trained model's feature names exactly
+        X = X[expected_features]
+
     print("⚙️ Running XGBoost model inference...")
     try:
         # Get raw probability scores

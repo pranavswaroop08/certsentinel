@@ -64,6 +64,11 @@ def load_features(csv_path: str) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
     X_dicts, y, domains = build_feature_matrix(csv_path)
 
     X_df = pd.DataFrame(X_dicts)
+    
+    # Ensure all columns are numeric/boolean (XGBoost does not allow 'object' type for 'asn')
+    if "asn" in X_df.columns:
+        X_df["asn"] = pd.to_numeric(X_df["asn"], errors="coerce").fillna(-1.0)
+        
     y_arr = np.array(y, dtype=np.int32)
 
     log.info(f"Feature matrix: {X_df.shape}  |  Phishing: {y_arr.sum()}  Benign: {(y_arr==0).sum()}")
@@ -205,6 +210,8 @@ def predict_domain(
 
     fv   = build_features(domain, parsed_cert, enrichment, graph_features)
     row  = pd.DataFrame([fv.to_dict()])
+    if "asn" in row.columns:
+        row["asn"] = pd.to_numeric(row["asn"], errors="coerce").fillna(-1.0)
     prob = float(model.predict_proba(row)[0, 1])
 
     # SHAP for this instance
