@@ -26,13 +26,38 @@ def load_domains(file_path: str) -> list[str]:
     
     if ext == ".csv":
         try:
-            df = pd.read_csv(file_path)
-            # Standardize column names
-            df = df.rename(columns={"Domain": "domain", "Domain ": "domain"})
-            if "domain" in df.columns:
-                return df["domain"].dropna().astype(str).tolist()
+            # Read first 100 rows to detect the correct domain column safely
+            df_sample = pd.read_csv(file_path, nrows=100, header=None)
+            
+            # Helper to check if a value looks like a domain or URL
+            def is_domain_like(val):
+                val_str = str(val).strip().lower()
+                if not val_str or val_str.isdigit() or len(val_str) < 4:
+                    return False
+                return "." in val_str and not val_str.endswith(".") and any(c.isalpha() for c in val_str)
+                
+            best_col = None
+            max_domains = -1
+            
+            for col in df_sample.columns:
+                domain_count = sum(df_sample[col].dropna().apply(is_domain_like))
+                if domain_count > max_domains:
+                    max_domains = domain_count
+                    best_col = col
+                    
+            if best_col is not None and max_domains > 0:
+                # Read the full file now that we know the correct column index
+                df = pd.read_csv(file_path, header=None)
+                
+                # Check if first row is a header
+                first_val = str(df.loc[0, best_col]).lower().strip()
+                header_words = ["url", "domain", "domain_name", "domain name", "hostname", "phish_detail_url"]
+                start_idx = 1 if first_val in header_words else 0
+                
+                return df.loc[start_idx:, best_col].dropna().astype(str).tolist()
             else:
-                # If no 'domain' column, try using first column
+                # Fallback to standard reading
+                df = pd.read_csv(file_path)
                 return df.iloc[:, 0].dropna().astype(str).tolist()
         except Exception as e:
             print(f"❌ Error reading CSV {file_path}: {e}")
