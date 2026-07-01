@@ -37,46 +37,59 @@ def clean_and_extract_domain(url_or_domain: str) -> str:
         
     return domain.lower().strip()
 
+def process_single(inp: str, provider) -> dict:
+    domain = clean_and_extract_domain(inp)
+    if not domain:
+        return None
+        
+    parsed = parse_domain_string(domain)
+    if parsed is None:
+        return None
+        
+    # Get live network/WHOIS enrichment
+    enrichment_data = {}
+    try:
+        enrich = provider.enrich_domain(domain)
+        creation_date = enrich.get("creation_date")
+        if creation_date:
+            from datetime import datetime, timezone
+            age_delta = datetime.now(timezone.utc) - creation_date
+            enrichment_data["domain_age_hours"] = age_delta.total_seconds() / 3600.0
+            
+        enrichment_data["asn"] = enrich.get("asn")
+        enrichment_data["registrar"] = enrich.get("registrar", "")
+        enrichment_data["registrant_country"] = enrich.get("country", "")
+        enrichment_data["nameservers"] = enrich.get("nameservers", [])
+        enrichment_data["ip_diversity"] = len(enrich.get("ips", []))
+        enrichment_data["current_ip_count"] = len(enrich.get("ips", []))
+    except Exception:
+        pass
+
+    # Build the 31-feature vector
+    fv = build_features(domain=domain, parsed_cert=parsed, enrichment=enrichment_data)
+    
+    row_dict = fv.to_dict()
+    row_dict["label"] = 0  # Benign
+    row_dict["domain"] = domain
+    return row_dict
+
 def add_domains(inputs: list[str]):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     provider = get_enrichment_provider()
     new_rows = []
     
-    for inp in inputs:
-        domain = clean_and_extract_domain(inp)
-        if not domain:
-            continue
-            
-        print(f"🔍 Extracting features for: {domain}...")
-        parsed = parse_domain_string(domain)
-        if parsed is None:
-            continue
-            
-        # Get live network/WHOIS enrichment
-        enrichment_data = {}
-        try:
-            enrich = provider.enrich_domain(domain)
-            creation_date = enrich.get("creation_date")
-            if creation_date:
-                from datetime import datetime, timezone
-                age_delta = datetime.now(timezone.utc) - creation_date
-                enrichment_data["domain_age_hours"] = age_delta.total_seconds() / 3600.0
-                
-            enrichment_data["asn"] = enrich.get("asn")
-            enrichment_data["registrar"] = enrich.get("registrar", "")
-            enrichment_data["registrant_country"] = enrich.get("country", "")
-            enrichment_data["nameservers"] = enrich.get("nameservers", [])
-            enrichment_data["ip_diversity"] = len(enrich.get("ips", []))
-            enrichment_data["current_ip_count"] = len(enrich.get("ips", []))
-        except Exception:
-            pass
-
-        # Build the 31-feature vector
-        fv = build_features(domain=domain, parsed_cert=parsed, enrichment=enrichment_data)
-        
-        row_dict = fv.to_dict()
-        row_dict["label"] = 0  # Benign
-        row_dict["domain"] = domain
-        new_rows.append(row_dict)
+    print(f"⚙️ Running features extraction in parallel for {len(inputs)} domains...")
+    with ThreadPoolExecutor(max_workers=60) as executor:
+        futures = {executor.submit(process_single, inp, provider): inp for inp in inputs}
+        completed = 0
+        total = len(futures)
+        for future in as_completed(futures):
+            res = future.result()
+            if res is not None:
+                new_rows.append(res)
+            completed += 1
+            if completed % 100 == 0 or completed == total:
+                print(f"   Progress: {completed}/{total} domains processed ({completed/total*100:.1f}%)")
         
     if not new_rows:
         print("⚠️ No valid domains/URLs to add.")
