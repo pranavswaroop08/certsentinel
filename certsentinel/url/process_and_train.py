@@ -16,50 +16,68 @@ from certsentinel.url.add_phishing import add_domains as add_phishing_domains
 from certsentinel.url.add_benign import add_domains as add_benign_domains
 from certsentinel.models.train_custom import main as train_model
 
-def main():
-    if len(sys.argv) < 2:
-        print("Usage:")
-        print("  python process_and_train.py <path_to_labeled_csv>")
+def load_domains(file_path: str) -> list[str]:
+    """Helper to load domain/URL list from either a .csv or .txt file."""
+    if not os.path.exists(file_path):
+        print(f"❌ Error: File not found at {file_path}")
         sys.exit(1)
-
-    input_csv = sys.argv[1]
-    if not os.path.exists(input_csv):
-        print(f"❌ Error: Input file not found at {input_csv}")
-        sys.exit(1)
-
-    print(f"🚀 Loading dataset from {input_csv}...")
-    try:
-        df = pd.read_csv(input_csv)
-    except Exception as e:
-        print(f"❌ Error reading CSV: {e}")
-        sys.exit(1)
-
-    # Standardize column names
-    df = df.rename(columns={"Domain": "domain", "Domain ": "domain"})
+        
+    ext = os.path.splitext(file_path)[1].lower()
     
-    if "domain" not in df.columns or "label" not in df.columns:
-        print("❌ Error: CSV must contain 'Domain' (or 'domain') and 'label' columns.")
+    if ext == ".csv":
+        try:
+            df = pd.read_csv(file_path)
+            # Standardize column names
+            df = df.rename(columns={"Domain": "domain", "Domain ": "domain"})
+            if "domain" in df.columns:
+                return df["domain"].dropna().astype(str).tolist()
+            else:
+                # If no 'domain' column, try using first column
+                return df.iloc[:, 0].dropna().astype(str).tolist()
+        except Exception as e:
+            print(f"❌ Error reading CSV {file_path}: {e}")
+            sys.exit(1)
+    else:
+        # Treat as plain text file (one URL/domain per line)
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                return [line.strip() for line in f if line.strip()]
+        except Exception as e:
+            print(f"❌ Error reading text file {file_path}: {e}")
+            sys.exit(1)
+
+def main():
+    if len(sys.argv) < 3:
+        print("Usage:")
+        print("  python process_and_train.py <phishing_file> <benign_file>")
+        print("\nNote: Files can be .csv (with domain column) or .txt (one URL per line).")
         sys.exit(1)
 
-    # Separate classes
-    phish_df = df[df["label"] == 1]
-    benign_df = df[df["label"] == 0]
+    phish_file = sys.argv[1]
+    benign_file = sys.argv[2]
 
-    num_phish = len(phish_df)
-    num_benign = len(benign_df)
+    print(f"🚀 Loading datasets...")
+    phish_domains = load_domains(phish_file)
+    benign_domains = load_domains(benign_file)
 
-    print(f"📊 Found: {num_phish:,} phishing and {num_benign:,} benign domains.")
+    num_phish = len(phish_domains)
+    num_benign = len(benign_domains)
+
+    print(f"📊 Found: {num_phish:,} phishing domains and {num_benign:,} benign domains.")
 
     if num_phish == 0 or num_benign == 0:
-        print("❌ Error: Both classes must have at least 1 domain to balance.")
+        print("❌ Error: Both files must have at least 1 domain to balance.")
         sys.exit(1)
 
-    # Balance the dataset (match the counts)
+    # Balance the datasets
     min_count = min(num_phish, num_benign)
     print(f"⚖️ Balancing classes to match size of {min_count:,} each...")
 
-    phish_balanced = phish_df.sample(n=min_count, random_state=42)["domain"].tolist()
-    benign_balanced = benign_df.sample(n=min_count, random_state=42)["domain"].tolist()
+    # Randomly sample to balance
+    import random
+    random.seed(42)
+    phish_balanced = random.sample(phish_domains, min_count)
+    benign_balanced = random.sample(benign_domains, min_count)
 
     # Feed to add_phishing.py
     print(f"\n📥 Feeding {min_count} phishing domains to add_phishing pipeline...")
