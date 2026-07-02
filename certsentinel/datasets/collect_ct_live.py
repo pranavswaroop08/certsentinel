@@ -140,6 +140,66 @@ CSV_FIELDS = [
     "is_letsencrypt",   # True if issuer is Let's Encrypt
 ]
 
+# ── SCHEMA VALIDATION ────────────────────────────────────────────────────
+
+def _read_header(path: str) -> list | None:
+    """Read just the first row of an existing CSV. Returns None if the file
+    doesn't exist or is empty."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+        return header
+    except Exception:
+        return None
+
+
+def open_csv_with_schema_guard(path: str, fieldnames: list, label: str):
+    """
+    Open `path` for appending, but only if its existing header matches
+    `fieldnames` exactly. If the file doesn't exist, create it fresh with
+    the current header. If it exists with a *different* header (e.g. left
+    over from an older version of the collector), never append to it —
+    that silently corrupts the dataset with mixed schemas. Instead, route
+    output to a new, timestamped file so old and new data stay separate
+    and every file on disk has exactly one unambiguous schema.
+
+    Returns (file_handle, csv.DictWriter, path_actually_used, is_new_file).
+    """
+    existing_header = _read_header(path)
+
+    if existing_header is None:
+        # No file yet (or empty file) — create normally.
+        target = path
+        is_new_file = True
+    elif existing_header == fieldnames:
+        # Schema matches — safe to keep appending.
+        target = path
+        is_new_file = False
+    else:
+        # Schema mismatch — do NOT append. Route to a new timestamped file.
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        base, ext = os.path.splitext(path)
+        target = f"{base}.{stamp}{ext}"
+        is_new_file = True
+        with print_lock:
+            print(f"{RED}[SCHEMA]{RST} {label} header mismatch detected for:")
+            print(f"           {path}")
+            print(f"           Existing header has {len(existing_header)} columns; "
+                  f"current schema has {len(fieldnames)} columns.")
+            print(f"           Refusing to append (would corrupt the dataset).")
+            print(f"           Writing this run's {label} output to a new file instead:")
+            print(f"           {target}")
+
+    fh = open(target, "a", newline="", encoding="utf-8")
+    writer_obj = csv.DictWriter(fh, fieldnames=fieldnames)
+    if is_new_file:
+        writer_obj.writeheader()
+    return fh, writer_obj, target, is_new_file
+
+
 # ── SHARED STATE ──────────────────────────────────────────────────────────
 total            = 0
 running          = True
@@ -151,17 +211,44 @@ fout             = None
 writer           = None
 fout_features    = None
 writer_features  = None
+OUTPUT_CSV_PATH          = None  # actual path written to this run (may differ from OUTPUT_CSV)
+OUTPUT_FEATURES_CSV_PATH = None
 
 # ── COUNTERS ──────────────────────────────────────────────────────────────
-total_seen       = 0
-filtered_suffix  = 0
-filtered_keyword = 0
-filtered_san     = 0
-kept             = 0
+# NOTE on semantics: total_seen / filtered_suffix / filtered_keyword /
+# filtered_san / passed_filters are all incremented inside parse_cert(),
+# i.e. PER LOG ENTRY, before domain-level dedup runs. A domain that is
+# reissued or cross-logged multiple times will pass the lexical filters
+# (and increment passed_filters) every time it's seen, even though it may
+# only ever be *written* once per 24h. skipped_dedup and total (the
+# "Unique domains written" count) are the only two counters that reflect
+# post-dedup, actually-emitted state.
+total_seen       = 0   # SAN names seen across all entries (pre-filter)
+filtered_suffix  = 0   # dropped by SKIP_SUFFIXES
+filtered_keyword = 0   # dropped by SKIP_KEYWORDS
+filtered_san     = 0   # dropped because cert had >=50 SANs
+passed_filters   = 0   # survived lexical filters (pre-dedup, may double-count reissues)
+skipped_dedup    = 0   # suppressed by the 24h domain dedup window (post-filter)
 
 # ── DEDUPLICATION ─────────────────────────────────────────────────────────
-_seen_domains    = {}  # domain -> last_seen_timestamp
-_seen_lock       = threading.Lock()
+_seen_domains       = {}  # domain -> last_seen_timestamp
+_seen_lock          = threading.Lock()
+DEDUP_WINDOW_SECONDS = 86400
+# How often (in seconds) to sweep _seen_domains for stale entries so the
+# dict doesn't grow unboundedly on a long-running process. This does not
+# change dedup semantics — an entry is only ever evicted once it is older
+# than the dedup window, at which point it would no longer have blocked a
+# re-emission anyway.
+DEDUP_CLEANUP_INTERVAL_SECONDS = 1800  # 30 minutes
+_last_dedup_cleanup = time.time()
+
+# ── PER-LOG COVERAGE TRACKING ────────────────────────────────────────────
+# Diagnostic only — does not affect filtering, dedup, or emission. Tracks
+# how many entries each individual CT log actually contributed this run,
+# so a log going quiet/unreachable/rate-limited shows up explicitly in the
+# shutdown report instead of only showing up as a lower aggregate total.
+_log_entries_seen = {f"{l['name']}/{l['log']}": 0 for l in CT_LOGS}
+_log_stats_lock   = threading.Lock()
 
 # ── SQS INTEGRATION ────────────────────────────────────────────────────────
 ENABLE_SQS = os.environ.get("ENABLE_SQS", "false").lower() == "true"
@@ -218,16 +305,20 @@ def looks_valid(domain: str) -> bool:
 
 # ── CT LOG API ────────────────────────────────────────────────────────────
 
-def get_tree_size(log_url: str) -> int:
+def get_tree_size(log_url: str) -> int | None:
     try:
         r = SESSION.get(f"{log_url}ct/v1/get-sth", timeout=10)
         r.raise_for_status()
         return r.json()["tree_size"]
-    except Exception:
-        return 0
+    except Exception as e:
+        with print_lock:
+            print(f"\n{RED}[STH ERROR]{RST} {log_url}")
+            print(f"  Type: {type(e).__name__}")
+            print(f"  Detail: {repr(e)}")
+        return None
 
 
-def get_entries(log_url: str, start: int, end: int) -> list:
+def get_entries(log_url: str, start: int, end: int) -> list | None:
     try:
         r = SESSION.get(
             f"{log_url}ct/v1/get-entries",
@@ -236,8 +327,12 @@ def get_entries(log_url: str, start: int, end: int) -> list:
         )
         r.raise_for_status()
         return r.json().get("entries", [])
-    except Exception:
-        return []
+    except Exception as e:
+        with print_lock:
+            print(f"\n{RED}[GET_ENTRIES ERROR]{RST} {log_url} [{start}-{end}]")
+            print(f"  Type: {type(e).__name__}")
+            print(f"  Detail: {repr(e)}")
+        return None
 
 
 # ── CERT EXTRACTION ───────────────────────────────────────────────────────
@@ -309,7 +404,7 @@ def parse_cert(entry: dict) -> dict | None:
     Returns a dict with cert metadata + cleaned list of domains,
     or None if the entry should be skipped.
     """
-    global total_seen, filtered_san, filtered_suffix, filtered_keyword, kept
+    global total_seen, filtered_san, filtered_suffix, filtered_keyword, passed_filters
 
     der = cert_der_from_entry(entry)
     if not der:
@@ -373,7 +468,7 @@ def parse_cert(entry: dict) -> dict | None:
     temp_seen = 0
     temp_suffix = 0
     temp_keyword = 0
-    temp_kept = 0
+    temp_passed = 0
 
     for raw in raw_names:
         if not isinstance(raw, str):
@@ -387,14 +482,14 @@ def parse_cert(entry: dict) -> dict | None:
             if any(k in cleaned for k in SKIP_KEYWORDS):
                 temp_keyword += 1
                 continue
-            temp_kept += 1
+            temp_passed += 1
             clean_domains.append(cleaned)
 
     with stats_lock:
         total_seen += temp_seen
         filtered_suffix += temp_suffix
         filtered_keyword += temp_keyword
-        kept += temp_kept
+        passed_filters += temp_passed
 
     if not clean_domains:
         return None
@@ -475,8 +570,13 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
     tracker = get_tracker()
     enrichment_provider = get_enrichment_provider()
 
-    # Record first seen in tracker (cert already recorded in process_entries)
-    tracker.record_first_seen(domain)
+    # NOTE: record_first_seen(domain) is deliberately deferred until AFTER
+    # build_features() below. Recording it here would make
+    # first_seen_days_ago read back its own just-written timestamp
+    # (now - now ≈ 0) for every row. By reading first and recording after,
+    # a domain first observed in a previous run reports a real age (loaded
+    # from the persistent store) while a brand-new domain honestly reports
+    # -1 (unknown).
 
     # Build features in real-time with enrichment and tracking
     try:
@@ -530,6 +630,10 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
             print(f"{RED}[FEAT_ERR]{RST} Failed to extract features for {domain}: {exc}")
         feat_dict = None
 
+    # Persist first_seen AFTER reading it above, so the next run can compute a
+    # real first_seen_days_ago for this domain (see note before build_features).
+    tracker.record_first_seen(domain)
+
     with csv_lock:
         if not running:
             return
@@ -571,10 +675,45 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
             print(f"  {GREY}── {total:,} collected | {total / elapsed:.0f}/sec ──{RST}")
 
 
+def _maybe_cleanup_seen_domains(now_ts: float):
+    """
+    Periodically evict entries from _seen_domains that have already aged
+    out of the dedup window. This does NOT change dedup semantics: an
+    entry past the window no longer blocks anything anyway, so removing
+    it is purely a memory-bound housekeeping step. Runs at most once per
+    DEDUP_CLEANUP_INTERVAL_SECONDS and is cheap relative to that interval,
+    so it has no measurable effect on per-certificate throughput.
+    """
+    global _last_dedup_cleanup
+    if now_ts - _last_dedup_cleanup < DEDUP_CLEANUP_INTERVAL_SECONDS:
+        return
+    with _seen_lock:
+        # Re-check inside the lock in case another thread just cleaned up.
+        if now_ts - _last_dedup_cleanup < DEDUP_CLEANUP_INTERVAL_SECONDS:
+            return
+        stale = [d for d, last_seen in _seen_domains.items()
+                 if now_ts - last_seen >= DEDUP_WINDOW_SECONDS]
+        for d in stale:
+            del _seen_domains[d]
+        _last_dedup_cleanup = now_ts
+        if stale:
+            with print_lock:
+                print(f"  {GREY}[cleanup] evicted {len(stale):,} stale dedup entries "
+                      f"({len(_seen_domains):,} remaining){RST}")
+
+
 def process_entries(entries: list, log_name: str, log_source: str):
+    global skipped_dedup
+
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     tracker = get_tracker()
     now_ts = time.time()
+
+    key = f"{log_source}/{log_name}"
+    with _log_stats_lock:
+        _log_entries_seen[key] = _log_entries_seen.get(key, 0) + len(entries)
+
+    _maybe_cleanup_seen_domains(now_ts)
 
     for entry in entries:
         result = parse_cert(entry)
@@ -592,8 +731,12 @@ def process_entries(entries: list, log_name: str, log_source: str):
         for domain in result["domains"]:
             with _seen_lock:
                 last_seen = _seen_domains.get(domain, 0.0)
-                if now_ts - last_seen < 86400:
+                if now_ts - last_seen < DEDUP_WINDOW_SECONDS:
+                    with stats_lock:
+                        skipped_dedup += 1
+                    print(f"SKIP: {domain}")
                     continue
+                print(f"NEW : {domain}")
                 _seen_domains[domain] = now_ts
 
             emit(domain, log_name, log_source, ts, result)
@@ -605,23 +748,30 @@ def poll_log(log: dict):
     log_url    = log["url"]
     log_name   = log["log"]
     log_source = log["name"]
+    key        = f"{log_source}/{log_name}"
 
     tree_size = get_tree_size(log_url)
-    if tree_size == 0:
+    if tree_size is None or tree_size == 0:
         with print_lock:
-            print(f"  {RED}[SKIP]{RST} {log_source} / {log_name} — unreachable")
+            print(f"  {RED}[SKIP]{RST} {log_source} / {log_name} — unreachable or failed to get STH")
+        with _log_stats_lock:
+            _log_entries_seen[key] = -1  # sentinel: never came up at all
         return
 
     with print_lock:
         print(f"  {GRN}[LIVE]{RST} {log_source:<12} {log_name:<20} tip={tree_size:,}")
 
-    current = tree_size  # start from the current tip; collect new entries only
+    BACKLOG = 256
+    current = max(0, tree_size - BACKLOG)
     BATCH   = 256
     POLL    = 3          # seconds between tree-size checks
+    empty_fetch_streak = 0
 
     while running:
         try:
             new_size = get_tree_size(log_url)
+            if new_size is None:
+                raise Exception("Failed to retrieve Signed Tree Head (STH)")
             if new_size <= current:
                 time.sleep(POLL)
                 continue
@@ -633,10 +783,21 @@ def poll_log(log: dict):
             while current < new_size and running:
                 end     = min(current + BATCH - 1, new_size - 1)
                 entries = get_entries(log_url, current, end)
+                if entries is None:
+                    raise Exception("Failed to retrieve log entries")
+                
                 if entries:
+                    empty_fetch_streak = 0
                     process_entries(entries, log_name, log_source)
                     current = end + 1
                 else:
+                    empty_fetch_streak += 1
+                    if empty_fetch_streak == 5:
+                        with print_lock:
+                            print(f"  {RED}[WARN]{RST} {log_source}/{log_name}: "
+                                  f"get-entries returning empty repeatedly despite "
+                                  f"{new_size - current:,} unread entries — "
+                                  f"check network/rate-limit on this log")
                     time.sleep(1)
                     break
 
@@ -649,7 +810,7 @@ def poll_log(log: dict):
 # ── MAIN ──────────────────────────────────────────────────────────────────
 
 def stop_handler(sig, frame):
-    global running, total_seen, filtered_suffix, filtered_keyword, filtered_san, kept
+    global running, total_seen, filtered_suffix, filtered_keyword, filtered_san, passed_filters, skipped_dedup
     running = False
     elapsed = max(time.time() - start_time, 1)
 
@@ -659,13 +820,22 @@ def stop_handler(sig, frame):
     print(f"  Runtime   : {elapsed:.0f}s")
     print(f"  Collected : {total:,} domains")
     print(f"  Rate      : {total / elapsed:.1f} domains/sec")
-    print(f"  CSV       : {OUTPUT_CSV}")
-    print(f"\n{BOLD}  Filtering Stats:{RST}")
-    print(f"    Total Seen       : {total_seen:,}")
-    print(f"    Filtered Suffix  : {filtered_suffix:,}")
-    print(f"    Filtered Keyword : {filtered_keyword:,}")
-    print(f"    Filtered SAN     : {filtered_san:,}")
-    print(f"    Kept / Written   : {kept:,}")
+    print(f"  CSV       : {OUTPUT_CSV_PATH if OUTPUT_CSV_PATH else OUTPUT_CSV}")
+    print(f"\n{BOLD}  Pipeline Stats (pre-dedup counts can include repeat sightings){RST}")
+    print(f"    Total SAN Names Seen      : {total_seen:,}")
+    print(f"    Filtered by Suffix        : {filtered_suffix:,}")
+    print(f"    Filtered by Keyword       : {filtered_keyword:,}")
+    print(f"    Filtered by SAN Count     : {filtered_san:,}")
+    print(f"    Passed Lexical Filters    : {passed_filters:,}   {GREY}(pre-dedup; may count the same domain more than once){RST}")
+    print(f"    Skipped (24h Dedup)       : {skipped_dedup:,}   {GREY}(already emitted within the last 24h){RST}")
+    print(f"    Unique Domains Written    : {total:,}   {GREY}(actual rows added to CSV this run){RST}")
+    print(f"\n{BOLD}  Per-Log Entry Coverage:{RST}")
+    with _log_stats_lock:
+        for key, count in _log_entries_seen.items():
+            if count == -1:
+                print(f"    {key:<26} {RED}UNREACHABLE — never came up{RST}")
+            else:
+                print(f"    {key:<26} {count:,} entries")
     print(f"{'='*55}")
 
     if ENABLE_SQS:
@@ -680,21 +850,18 @@ def stop_handler(sig, frame):
 
 
 def run():
-    global writer, fout, writer_features, fout_features
+    global writer, fout, writer_features, fout_features, OUTPUT_CSV_PATH, OUTPUT_FEATURES_CSV_PATH
 
     os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
-    file_exists = os.path.exists(OUTPUT_CSV)
-    fout   = open(OUTPUT_CSV, "a", newline="", encoding="utf-8")
-    writer = csv.DictWriter(fout, fieldnames=CSV_FIELDS)
-    if not file_exists:
-        writer.writeheader()
 
-    features_exist = os.path.exists(OUTPUT_FEATURES_CSV)
-    fout_features   = open(OUTPUT_FEATURES_CSV, "a", newline="", encoding="utf-8")
-    feature_fields  = ["domain"] + FeatureVector.feature_names()
-    writer_features = csv.DictWriter(fout_features, fieldnames=feature_fields)
-    if not features_exist:
-        writer_features.writeheader()
+    fout, writer, OUTPUT_CSV_PATH, _ = open_csv_with_schema_guard(
+        OUTPUT_CSV, CSV_FIELDS, "domains CSV"
+    )
+
+    feature_fields = ["domain"] + FeatureVector.feature_names()
+    fout_features, writer_features, OUTPUT_FEATURES_CSV_PATH, _ = open_csv_with_schema_guard(
+        OUTPUT_FEATURES_CSV, feature_fields, "features CSV"
+    )
 
     signal.signal(signal.SIGINT, stop_handler)
 
@@ -702,7 +869,7 @@ def run():
     print(f"{BOLD}  CertSentinel — CT Log Raw Collector{RST}")
     print(f"{'='*55}")
     print(f"  Sources : Google · Cloudflare (4 + 2 logs)")
-    print(f"  Output  : {OUTPUT_CSV}")
+    print(f"  Output  : {OUTPUT_CSV_PATH}")
     print(f"  Columns : {', '.join(CSV_FIELDS)}")
     print(f"  {CYN}LE{RST} = Let's Encrypt   {YEL}wildcard{RST} = wildcard cert")
     print(f"{BOLD}{'-'*55}{RST}\n")

@@ -6,6 +6,8 @@ Includes union-find for graph component size tracking.
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import os
+import sqlite3
 import threading
 from typing import Optional, Dict
 
@@ -62,7 +64,7 @@ class UnionFind:
 class RuntimeTracker:
     """Thread-safe runtime tracker for graph and enrichment features."""
 
-    def __init__(self):
+    def __init__(self, persist_path: Optional[str] = None):
         self.lock = threading.Lock()
 
         # Graph structures
@@ -71,7 +73,7 @@ class RuntimeTracker:
         self.ip_to_domains = defaultdict(set)        # IP → {domains}
         self.asn_to_domains = defaultdict(set)       # ASN → {domains}
         self.ns_to_domains = defaultdict(set)        # nameserver → {domains}
-        self.domain_first_seen = {}                  # domain → timestamp
+        self.domain_first_seen = {}                  # domain → timestamp (warm cache)
         self.issuer_counts = defaultdict(int)        # issuer_cn → count
         self.cert_log_count = defaultdict(set)       # cert_serial → {log_names}
 
@@ -82,18 +84,85 @@ class RuntimeTracker:
         self.domain_whois = {}                        # domain → whois_data
         self.domain_dns = {}                          # domain → dns_data
 
+        # Cross-run persistence for first_seen so first_seen_days_ago becomes
+        # meaningful instead of always ~0. The in-memory dict above is warmed
+        # from this store on startup.
+        self._db = None
+        self._init_persistence(persist_path)
+
+    def _init_persistence(self, persist_path: Optional[str]):
+        """Open (or create) the sqlite first_seen store and warm the cache."""
+        try:
+            if persist_path is None:
+                base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                persist_path = os.path.join(base, "data", "first_seen.db")
+            os.makedirs(os.path.dirname(persist_path), exist_ok=True)
+            # check_same_thread=False: the singleton is shared across poll
+            # threads; all access is serialised under self.lock.
+            self._db = sqlite3.connect(persist_path, check_same_thread=False)
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS first_seen ("
+                "domain TEXT PRIMARY KEY, ts TEXT NOT NULL)"
+            )
+            self._db.commit()
+            # Warm the in-memory cache from prior runs.
+            for domain, ts in self._db.execute("SELECT domain, ts FROM first_seen"):
+                dt = self._parse_ts(ts)
+                if dt is not None:
+                    self.domain_first_seen[domain] = dt
+        except Exception:
+            # Persistence is best-effort; fall back to in-memory only.
+            self._db = None
+
+    @staticmethod
+    def _parse_ts(ts: str) -> Optional[datetime]:
+        try:
+            dt = datetime.fromisoformat(ts)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+
     def record_cert(self, domain: str, cert_serial: str, issuer_cn: str, log_name: str):
-        """Record certificate association."""
+        """
+        Record certificate association AND union the domain with its
+        certificate node in the component graph.
+
+        Previously the union only happened in record_cert_domain(), which was
+        never called on the live path — so graph_component_size was built from
+        IP/NS edges alone and undercounted certificate-connected clusters
+        (e.g. many domains packed into one SAN list). Unioning here means every
+        domain sharing a cert_serial lands in the same component.
+        """
         with self.lock:
             self.cert_to_domains[cert_serial].add(domain)
             self.issuer_counts[issuer_cn] += 1
             self.cert_log_count[cert_serial].add(log_name)
+            # Certificate edge participates in union-find.
+            self.uf.union(f"domain:{domain}", f"cert:{cert_serial}")
 
     def record_first_seen(self, domain: str):
-        """Record first observation of a domain."""
+        """
+        Record first observation of a domain, persisting it across runs.
+
+        Must be called AFTER first_seen_days_ago has been read for this domain
+        in a given run: on the very first sighting the feature is an honest
+        -1 (unknown), and only on a later run — once this row exists on disk —
+        does the domain report a real age.
+        """
         with self.lock:
-            if domain not in self.domain_first_seen:
-                self.domain_first_seen[domain] = datetime.now(timezone.utc)
+            if domain in self.domain_first_seen:
+                return
+            now = datetime.now(timezone.utc)
+            self.domain_first_seen[domain] = now
+            if self._db is not None:
+                try:
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO first_seen(domain, ts) VALUES(?, ?)",
+                        (domain, now.isoformat()),
+                    )
+                    self._db.commit()
+                except Exception:
+                    pass
 
     def record_ip(self, domain: str, ip: str):
         """Record domain→IP mapping and update graph component."""
