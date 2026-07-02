@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -69,6 +70,15 @@ BRAND_KEYWORDS: list[str] = [
 ]
 
 # ---------------------------------------------------------------------------
+# Phishing lure keywords (common in malicious subdomains/domains)
+# ---------------------------------------------------------------------------
+
+SUSPICIOUS_KEYWORDS: list[str] = [
+    "secure", "verify", "login", "account", "update",
+    "confirm", "signin", "webscr", "wallet",
+]
+
+# ---------------------------------------------------------------------------
 # Char substitution patterns (typosquat signals)
 # ---------------------------------------------------------------------------
 
@@ -100,11 +110,11 @@ def _has_homograph(domain: str) -> bool:
 @dataclass
 class FeatureVector:
     """
-    31-feature vector per domain.
-    Lexical (12) + Cert metadata (7) + Infra/enrichment (7) + Graph (5)
+    32-feature vector per domain.
+    Lexical (16) + Cert metadata (6) + Infra/enrichment (5) + Graph (5)
     """
 
-    # --- Lexical (12) ---
+    # --- Lexical (16) ---
     edit_distance: float = 0.0           # Levenshtein to nearest brand
     char_substitution_count: int = 0     # typosquat char swaps
     entropy: float = 0.0                 # Shannon entropy
@@ -114,27 +124,29 @@ class FeatureVector:
     domain_length: int = 0               # total char count
     hyphen_count: int = 0                # hyphens in domain
     brand_keyword_present: bool = False  # known brand substring
-    lookalike_score: float = 0.0         # IDN homograph flag
+    brand_in_subdomain: bool = False     # brand token in subdomain label, not SLD
     vowel_ratio: float = 0.0             # vowels / total chars
     repetition_score: float = 0.0        # bigram repetition
+    suspicious_keyword_count: int = 0    # count of phishing-lure tokens
+    brand_edit_combo: float = 0.0        # near-brand-typo AND risky-TLD composite
+    subdomain_entropy: float = 0.0       # entropy of subdomain labels only
+    max_consonant_run: int = 0           # longest consecutive-consonant run
 
-    # --- Certificate metadata (8) ---
+    # --- Certificate metadata (6) ---
     issuer_is_letsencrypt: bool = False
     validity_days: int = 0
-    san_count: int = 0
     wildcard_present: bool = False
-    cert_reuse_count: int = 0            # populated later by graph layer
+    free_cert_risk_combo: bool = False   # free cert + wildcard + risky TLD combo
     hours_since_issuance: float = 0.0   # 0.0 = just issued
     issuer_diversity_score: float = 0.0  # populated later
 
-    # --- Infrastructure / enrichment (7) ---
+
+    # --- Infrastructure / enrichment (5) ---
     domain_age_hours: float = -1.0       # -1 = unknown
     asn: Optional[int] = None            # Exposed ASN (no reputation fabrication)
     current_ip_count: int = 0            # Current DNS A record count (not historical)
     registrant_country_risk: float = 0.0
     registrar_risk_score: float = 0.0
-    ip_diversity: int = 0                # Runtime observed IP diversity
-    first_seen_days_ago: float = -1.0    # -1 = unknown
 
     # --- Graph-derived (5) ---
     ns_degree: int = 0
@@ -203,7 +215,7 @@ def _nearest_brand_distance(domain: str) -> tuple[float, str]:
     sld = parts[-2] if len(parts) >= 2 else parts[0]
     # Also check each hyphen-separated token inside SLD
     tokens = [sld] + sld.split("-")
-    
+
     best_dist = float("inf")
     best_brand = ""
     for token in tokens:
@@ -239,6 +251,190 @@ def _vowel_ratio(domain: str) -> float:
     return vowels / len(clean)
 
 
+def _brand_in_subdomain(labels: list[str]) -> bool:
+    """True if a brand token appears in a subdomain label, not the
+    registrable domain itself (e.g. paypal.secure-x.com fires;
+    paypal.com does not — brand_keyword_present already covers that case)."""
+    if len(labels) < 3:
+        return False
+    sub = ".".join(labels[:-2])
+    return any(b in sub for b in BRAND_KEYWORDS)
+
+
+def _suspicious_keyword_count(domain: str) -> int:
+    """Count of phishing-lure tokens present in the domain string."""
+    return sum(kw in domain for kw in SUSPICIOUS_KEYWORDS)
+
+
+def _brand_edit_combo(edit_distance: float, tld_risk_score: float) -> float:
+    """Composite typosquat signal: fires only when the domain is both
+    close to a known brand (edit_distance <= 3) AND sits on a risky TLD.
+    Gives trees a single clean split instead of two separate weak ones."""
+    if edit_distance <= 3.0 and tld_risk_score >= 0.7:
+        return (4.0 - edit_distance) * tld_risk_score
+    return 0.0
+
+
+def _subdomain_entropy(labels: list[str]) -> float:
+    """Shannon entropy computed on the subdomain labels only (excludes
+    SLD + TLD), so a randomly-generated subdomain prefix isn't diluted
+    by the legitimate registrable part of the domain."""
+    if len(labels) < 3:
+        return 0.0
+    sub = "".join(labels[:-2])
+    return _shannon_entropy(sub)
+
+
+def _max_consonant_run(s: str) -> int:
+    """Longest run of consecutive consonants — catches DGA/random-string
+    domains that natural brand/dictionary names don't produce."""
+    vowels = set("aeiou")
+    best = cur = 0
+    for ch in s:
+        if ch.isalpha() and ch not in vowels:
+            cur += 1
+            best = max(best, cur)
+        else:
+            cur = 0
+    return best
+
+
+def _free_cert_risk_combo(is_letsencrypt: bool, wildcard: bool, tld_risk_score: float) -> bool:
+    """Free cert + wildcard + risky TLD combo — common phishing-kit
+    fingerprint (fast, no-cost cert issuance on throwaway domains)."""
+    return bool(is_letsencrypt and wildcard and tld_risk_score >= 0.7)
+
+
+# ---------------------------------------------------------------------------
+# Model A ("threat-intelligence") features
+# ---------------------------------------------------------------------------
+# These 10 features are the ONLY inputs to the supervised Stage 4B classifier.
+# Every one encodes external knowledge (curated lists / tables) that a
+# character-level transformer cannot derive from raw characters alone, so
+# Model A and the transformer read disjoint inputs and produce decorrelated
+# signals for Stage 7 fusion. All are pure functions of the domain string and
+# are therefore reproducible bit-for-bit in both the labelled corpus and the
+# live CT stream. `build_model_a_features` is the single entry point shared by
+# offline training-set construction and live inference.
+
+# TLD category buckets (ordinal code, higher = higher abuse propensity).
+_TLD_FREE = {"tk", "ml", "ga", "cf", "gq", "pw"}
+_TLD_NEW_GTLD_HIGH = {
+    "xyz", "top", "club", "online", "site", "icu", "live", "shop", "store",
+    "info", "biz", "mobi",
+}
+_TLD_NEW_GTLD_LOW = {"io", "app", "dev", "co"}
+_TLD_LEGACY_GTLD = {"com", "net", "org", "edu", "gov", "mil"}
+# ccTLDs are matched by "2-letter and not a known gTLD" rather than enumerated.
+
+
+def _tld_category(tld: str) -> int:
+    """Bucket a TLD by class: 0 ccTLD, 1 legacy gTLD, 2 new gTLD (low-risk),
+    3 new gTLD (high-risk), 4 free, 5 other/unknown."""
+    t = tld.lower()
+    if t in _TLD_FREE:
+        return 4
+    if t in _TLD_NEW_GTLD_HIGH:
+        return 3
+    if t in _TLD_NEW_GTLD_LOW:
+        return 2
+    if t in _TLD_LEGACY_GTLD:
+        return 1
+    if len(t) == 2 and t.isalpha():
+        return 0  # country-code TLD
+    return 5
+
+
+# Leetspeak single-character substitutions (digit/symbol -> letter). Kept
+# distinct from `homograph_confusable_count` (multi-character shape confusables)
+# so the two features carry non-overlapping signal.
+_LEET_CHARS = set("013457@$")
+
+# Multi-character ASCII shape confusables (e.g. "rn" reads as "m").
+_CONFUSABLE_MULTIGRAPHS = ["rn", "vv", "cl", "cj", "vy", "nn", "ii"]
+
+
+def _leet_substitution_count(s: str) -> int:
+    return sum(s.count(c) for c in _LEET_CHARS)
+
+
+def _homograph_confusable_count(s: str) -> int:
+    return sum(s.count(mg) for mg in _CONFUSABLE_MULTIGRAPHS)
+
+
+def _brand_edit_min_normalized(edit_distance: float, nearest_brand: str) -> float:
+    """edit_distance normalised by the nearest brand's length, so a 1-edit
+    typosquat of a long brand ("paypa1" vs "paypal") scores much lower
+    (closer) than a 1-edit difference from a short unrelated token."""
+    denom = max(len(nearest_brand), 1)
+    return float(edit_distance) / denom
+
+
+# Lazily-loaded English wordlist for `registrable_domain_in_wordlist`.
+_WORDLIST: Optional[set] = None
+_WORDLIST_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data", "wordlists", "words_alpha.txt",
+)
+
+
+def _get_wordlist() -> set:
+    global _WORDLIST
+    if _WORDLIST is None:
+        words: set = set()
+        try:
+            with open(_WORDLIST_PATH, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    w = line.strip().lower()
+                    if len(w) >= 3:  # drop trivial 1-2 letter matches
+                        words.add(w)
+        except OSError:
+            pass  # feature degrades to 0 if the asset is missing
+        _WORDLIST = words
+    return _WORDLIST
+
+
+def _registrable_domain_in_wordlist(labels: list[str]) -> bool:
+    """True if the SLD (or any of its hyphen-delimited tokens) is a dictionary
+    word — legitimate registrable names are frequently real words, while
+    typosquats/DGA output usually are not."""
+    sld = labels[-2] if len(labels) >= 2 else (labels[0] if labels else "")
+    words = _get_wordlist()
+    if not words:
+        return False
+    for token in [sld] + sld.split("-"):
+        if len(token) >= 3 and token in words:
+            return True
+    return False
+
+
+def build_model_a_features(domain: str) -> dict:
+    """Compute the 10 Model A threat-intelligence features for a domain.
+
+    Shared by ml/build_model_a_dataset.py (training) and the live inference
+    path so the two can never drift. Returns a dict keyed by the exact names
+    in ml.feature_contract.MODEL_A_FEATURES.
+    """
+    clean = str(domain).lower().strip()
+    labels = clean.split(".")
+    tld = labels[-1] if labels else ""
+
+    edit_dist, nearest_brand = _nearest_brand_distance(clean)
+
+    return {
+        "tld_risk_score": TLD_RISK.get(tld, 0.3),
+        "tld_category": _tld_category(tld),
+        "brand_keyword_present": int(any(b in clean for b in BRAND_KEYWORDS)),
+        "brand_in_subdomain": int(_brand_in_subdomain(labels)),
+        "edit_distance": float(edit_dist),
+        "brand_edit_min_normalized": _brand_edit_min_normalized(edit_dist, nearest_brand),
+        "char_substitution_count": _leet_substitution_count(clean),
+        "homograph_confusable_count": _homograph_confusable_count(clean),
+        "suspicious_keyword_count": _suspicious_keyword_count(clean),
+        "registrable_domain_in_wordlist": int(_registrable_domain_in_wordlist(labels)),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Main builder
 # ---------------------------------------------------------------------------
@@ -254,9 +450,9 @@ def build_features(
     Build a FeatureVector from a domain string + optional enrichment.
 
     Works in three modes:
-      1. domain only         → lexical features only (12/31)
-      2. domain + parsed_cert → lexical + cert features (19/31)
-      3. all inputs          → full 31 features
+      1. domain only         → lexical features only (16/32)
+      2. domain + parsed_cert → lexical + cert features (22/32)
+      3. all inputs          → full 32 features
 
     Args:
         domain: Domain to extract features from
@@ -299,8 +495,12 @@ def build_features(
     fv.edit_distance = edit_dist
     fv.brand_keyword_present = any(b in clean for b in BRAND_KEYWORDS)
 
-    # Lookalike / homograph
-    fv.lookalike_score = 1.0 if _has_homograph(clean) else 0.0
+    # New lexical features (32-feature schema)
+    fv.brand_in_subdomain = _brand_in_subdomain(labels)
+    fv.suspicious_keyword_count = _suspicious_keyword_count(clean)
+    fv.brand_edit_combo = _brand_edit_combo(fv.edit_distance, fv.tld_risk_score)
+    fv.subdomain_entropy = _subdomain_entropy(labels)
+    fv.max_consonant_run = _max_consonant_run(core)
 
     # ------------------------------------------------------------------ #
     # Certificate metadata features
@@ -319,7 +519,6 @@ def build_features(
             ("let's encrypt" in issuer_cn or "letsencrypt" in issuer_cn)
         )
         fv.validity_days = parsed_cert.validity_days or 0
-        fv.san_count = parsed_cert.san_count or 1
         fv.wildcard_present = getattr(parsed_cert, "wildcard", getattr(parsed_cert, "wildcard_present", False))
         cert_serial = getattr(parsed_cert, "cert_serial", None)
 
@@ -329,15 +528,20 @@ def build_features(
             delta = now - parsed_cert.not_before
             fv.hours_since_issuance = delta.total_seconds() / 3600
 
+        # New cert-metadata feature (32-feature schema)
+        fv.free_cert_risk_combo = _free_cert_risk_combo(
+            fv.issuer_is_letsencrypt, fv.wildcard_present, fv.tld_risk_score
+        )
+
     # Graph-derived cert features (use tracker if available for live collection)
     if tracker and cert_serial:
-        fv.cert_reuse_count = tracker.get_cert_reuse_count(cert_serial)
         fv.cert_reuse_partner_count = tracker.get_cert_reuse_partners(domain, cert_serial)
         fv.issuer_diversity_score = tracker.get_issuer_diversity_score()
     else:
-        fv.cert_reuse_count = int(graph_features.get("cert_reuse_count", 0))
         fv.issuer_diversity_score = float(graph_features.get("issuer_diversity_score", 0.0))
         fv.cert_reuse_partner_count = int(graph_features.get("cert_reuse_partner_count", 0))
+
+
 
     # ------------------------------------------------------------------ #
     # Infrastructure / enrichment features
@@ -349,14 +553,15 @@ def build_features(
     fv.asn = enrichment.get("asn")  # Expose ASN without reputation fabrication
     fv.current_ip_count = int(
         enrichment.get("current_ip_count", 0)
+
+
+
+
+
+
+
+
     )
-
-
-    # First seen (use tracker if available for live collection)
-    if tracker:
-        fv.first_seen_days_ago = tracker.get_first_seen_days_ago(domain)
-    else:
-        fv.first_seen_days_ago = float(enrichment.get("first_seen_days_ago", -1.0))
 
     country = enrichment.get("registrant_country") or ""
     fv.registrant_country_risk = COUNTRY_RISK.get(
@@ -376,13 +581,11 @@ def build_features(
 
     # Use tracker for live collection, otherwise use precomputed graph_features
     if tracker:
-        fv.ip_diversity = tracker.get_ip_diversity(domain)        # ← ADD
         fv.shared_ip_count = tracker.get_shared_ip_count(domain)
         fv.asn_domain_count = tracker.get_asn_domain_count(enrichment.get("asn"))
         fv.ns_degree = tracker.get_ns_degree(domain, enrichment.get("nameservers", []))
         fv.graph_component_size = tracker.get_graph_component_size(domain)
     else:
-        fv.ip_diversity = int(enrichment.get("ip_diversity", 0))  # offline fallback, unchanged
         fv.ns_degree = int(graph_features.get("ns_degree", 0))
         fv.shared_ip_count = int(graph_features.get("shared_ip_count", 0))
         fv.graph_component_size = int(graph_features.get("graph_component_size", 1))
