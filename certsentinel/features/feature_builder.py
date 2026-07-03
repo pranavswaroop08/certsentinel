@@ -110,13 +110,19 @@ def _has_homograph(domain: str) -> bool:
 @dataclass
 class FeatureVector:
     """
-    32-feature vector per domain.
-    Lexical (16) + Cert metadata (6) + Infra/enrichment (5) + Graph (5)
+    38-feature vector per domain.
+    Lexical (21) + Cert metadata (7) + Infra/enrichment (5) + Graph (5)
+
+    This is the ON-DISK schema (live collector CSVs, campaign layer, analyst
+    review). Models consume routed subsets of it — see ml.feature_contract:
+      * Model A (supervised XGBoost): the 10 threat-intel features
+      * Model B (unsupervised anomaly): the 10 raw cert/graph features
+      * Char-transformer side features: the 9 pattern statistics
     """
 
-    # --- Lexical (16) ---
+    # --- Lexical (21) ---
     edit_distance: float = 0.0           # Levenshtein to nearest brand
-    char_substitution_count: int = 0     # typosquat char swaps
+    char_substitution_count: int = 0     # leetspeak swaps (0,1,3,4,5,7,@,$)
     entropy: float = 0.0                 # Shannon entropy
     digit_ratio: float = 0.0             # digits / total chars
     subdomain_depth: int = 0             # number of labels - 2
@@ -131,10 +137,16 @@ class FeatureVector:
     brand_edit_combo: float = 0.0        # near-brand-typo AND risky-TLD composite
     subdomain_entropy: float = 0.0       # entropy of subdomain labels only
     max_consonant_run: int = 0           # longest consecutive-consonant run
+    tld_category: int = 5                # TLD class bucket (0 cc .. 5 unknown)
+    brand_edit_min_normalized: float = 1.0  # edit_distance / len(nearest brand)
+    homograph_confusable_count: int = 0  # ASCII shape confusables (rn, vv, cl…)
+    registrable_domain_in_wordlist: bool = False  # SLD is an English word
+    digit_letter_transitions: int = 0    # digit<->letter boundaries (DGA tell)
 
-    # --- Certificate metadata (6) ---
+    # --- Certificate metadata (7) ---
     issuer_is_letsencrypt: bool = False
     validity_days: int = 0
+    san_count: int = 0                   # SAN-list size (cert-packing signal)
     wildcard_present: bool = False
     free_cert_risk_combo: bool = False   # free cert + wildcard + risky TLD combo
     hours_since_issuance: float = 0.0   # 0.0 = just issued
@@ -436,6 +448,49 @@ def build_model_a_features(domain: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Char-transformer side features (pattern statistics)
+# ---------------------------------------------------------------------------
+# These 9 features are pattern statistics a character-level model can in
+# principle learn from raw characters — they are provided to the transformer
+# as side features concatenated to its [CLS] embedding, NOT to Model A (that
+# would duplicate signal across the two models and hurt Stage 7 fusion).
+# Shared by the on-disk FeatureVector and the transformer data path.
+
+def _digit_letter_transitions(s: str) -> int:
+    """Count of adjacent digit<->letter boundaries ("x7q2" → 3). Random or
+    machine-generated names alternate far more than human-chosen ones."""
+    count = 0
+    for a, b in zip(s, s[1:]):
+        if (a.isdigit() and b.isalpha()) or (a.isalpha() and b.isdigit()):
+            count += 1
+    return count
+
+
+def build_transformer_side_features(domain: str) -> dict:
+    """Compute the 9 pattern-statistic side features for the char-transformer.
+
+    Keys match ml.feature_contract.TRANSFORMER_SIDE_FEATURES. Pure function of
+    the domain string; used by the transformer dataset and by build_features
+    so the on-disk vector and the model input can never drift.
+    """
+    clean = str(domain).lower().strip()
+    labels = clean.split(".")
+    core = labels[0]
+
+    return {
+        "entropy": _shannon_entropy(clean.replace(".", "")),
+        "digit_ratio": sum(c.isdigit() for c in clean) / max(len(clean), 1),
+        "domain_length": len(clean),
+        "hyphen_count": clean.count("-"),
+        "vowel_ratio": _vowel_ratio(clean),
+        "subdomain_depth": max(0, len(labels) - 2),
+        "digit_letter_transitions": _digit_letter_transitions(clean),
+        "max_consonant_run": _max_consonant_run(core),
+        "subdomain_entropy": _subdomain_entropy(labels),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main builder
 # ---------------------------------------------------------------------------
 
@@ -450,9 +505,9 @@ def build_features(
     Build a FeatureVector from a domain string + optional enrichment.
 
     Works in three modes:
-      1. domain only         → lexical features only (16/32)
-      2. domain + parsed_cert → lexical + cert features (22/32)
-      3. all inputs          → full 32 features
+      1. domain only         → lexical features only (21/38)
+      2. domain + parsed_cert → lexical + cert features (28/38)
+      3. all inputs          → full 38 features
 
     Args:
         domain: Domain to extract features from
@@ -468,39 +523,42 @@ def build_features(
     fv = FeatureVector()
 
     # ------------------------------------------------------------------ #
-    # Lexical features
+    # Lexical features — routed through the two shared builders so the
+    # on-disk vector always equals what the models actually consume.
     # ------------------------------------------------------------------ #
 
     clean = domain.lower().strip()
-    core = clean.split(".")[0] if "." in clean else clean  # first label
 
-    fv.domain_length = len(clean)
-    fv.entropy = _shannon_entropy(clean.replace(".", ""))
-    fv.digit_ratio = sum(c.isdigit() for c in clean) / max(len(clean), 1)
-    fv.hyphen_count = clean.count("-")
-    fv.vowel_ratio = _vowel_ratio(clean)
+    # Model A threat-intel features (10) — same function used at training
+    # and inference time. NOTE: char_substitution_count is leet-only here;
+    # multigraph shape confusables live in homograph_confusable_count.
+    ti = build_model_a_features(clean)
+    fv.tld_risk_score = ti["tld_risk_score"]
+    fv.tld_category = ti["tld_category"]
+    fv.brand_keyword_present = bool(ti["brand_keyword_present"])
+    fv.brand_in_subdomain = bool(ti["brand_in_subdomain"])
+    fv.edit_distance = ti["edit_distance"]
+    fv.brand_edit_min_normalized = ti["brand_edit_min_normalized"]
+    fv.char_substitution_count = ti["char_substitution_count"]
+    fv.homograph_confusable_count = ti["homograph_confusable_count"]
+    fv.suspicious_keyword_count = ti["suspicious_keyword_count"]
+    fv.registrable_domain_in_wordlist = bool(ti["registrable_domain_in_wordlist"])
+
+    # Char-transformer side features (9) — pattern statistics.
+    side = build_transformer_side_features(clean)
+    fv.entropy = side["entropy"]
+    fv.digit_ratio = side["digit_ratio"]
+    fv.domain_length = side["domain_length"]
+    fv.hyphen_count = side["hyphen_count"]
+    fv.vowel_ratio = side["vowel_ratio"]
+    fv.subdomain_depth = side["subdomain_depth"]
+    fv.digit_letter_transitions = side["digit_letter_transitions"]
+    fv.max_consonant_run = side["max_consonant_run"]
+    fv.subdomain_entropy = side["subdomain_entropy"]
+
+    # Unrouted lexical extras (on-disk / analyst only)
     fv.repetition_score = _repetition_score(clean)
-    fv.char_substitution_count = _char_substitution_count(clean)
-
-    # Subdomain depth = labels - 2  (sld + tld = 2)
-    labels = clean.split(".")
-    fv.subdomain_depth = max(0, len(labels) - 2)
-
-    # TLD risk
-    tld = labels[-1] if labels else ""
-    fv.tld_risk_score = TLD_RISK.get(tld, 0.3)
-
-    # Brand proximity
-    edit_dist, nearest_brand = _nearest_brand_distance(clean)
-    fv.edit_distance = edit_dist
-    fv.brand_keyword_present = any(b in clean for b in BRAND_KEYWORDS)
-
-    # New lexical features (32-feature schema)
-    fv.brand_in_subdomain = _brand_in_subdomain(labels)
-    fv.suspicious_keyword_count = _suspicious_keyword_count(clean)
     fv.brand_edit_combo = _brand_edit_combo(fv.edit_distance, fv.tld_risk_score)
-    fv.subdomain_entropy = _subdomain_entropy(labels)
-    fv.max_consonant_run = _max_consonant_run(core)
 
     # ------------------------------------------------------------------ #
     # Certificate metadata features
@@ -519,6 +577,7 @@ def build_features(
             ("let's encrypt" in issuer_cn or "letsencrypt" in issuer_cn)
         )
         fv.validity_days = parsed_cert.validity_days or 0
+        fv.san_count = int(getattr(parsed_cert, "san_count", 0) or 0)
         fv.wildcard_present = getattr(parsed_cert, "wildcard", getattr(parsed_cert, "wildcard_present", False))
         cert_serial = getattr(parsed_cert, "cert_serial", None)
 

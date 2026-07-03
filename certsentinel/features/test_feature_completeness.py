@@ -1,5 +1,5 @@
 """
-test_feature_completeness.py — Verify all 31 features are populated with meaningful values.
+test_feature_completeness.py — Verify all 38 features are populated with meaningful values.
 """
 
 import sys
@@ -28,7 +28,7 @@ class TestCert:
 
 
 def test_feature_completeness():
-    """Test that all 31 features are populated."""
+    """Test that all 38 features are populated."""
 
     print("=" * 60)
     print("CertSentinel Feature Completeness Test")
@@ -85,24 +85,27 @@ def test_feature_completeness():
     feature_names = FeatureVector.feature_names()
 
     print(f"\nTotal features defined: {len(feature_names)}")
-    print(f"Expected: 31\n")
+    print(f"Expected: 38\n")
 
-    # Categorize features
+    # Categorize features (38-field schema — keep in sync with FeatureVector)
     lexical = [
         "edit_distance", "char_substitution_count", "entropy", "digit_ratio",
         "subdomain_depth", "tld_risk_score", "domain_length", "hyphen_count",
-        "brand_keyword_present", "lookalike_score", "vowel_ratio", "repetition_score"
+        "brand_keyword_present", "brand_in_subdomain", "vowel_ratio",
+        "repetition_score", "suspicious_keyword_count", "brand_edit_combo",
+        "subdomain_entropy", "max_consonant_run", "tld_category",
+        "brand_edit_min_normalized", "homograph_confusable_count",
+        "registrable_domain_in_wordlist", "digit_letter_transitions",
     ]
 
     cert_metadata = [
         "issuer_is_letsencrypt", "validity_days", "san_count", "wildcard_present",
-        "cert_reuse_count", "hours_since_issuance", "issuer_diversity_score"
+        "free_cert_risk_combo", "hours_since_issuance", "issuer_diversity_score"
     ]
 
     enrichment = [
-        "domain_age_hours", "asn_rep_score", "historical_ip_count",
-        "registrant_country_risk", "registrar_risk_score", "ip_diversity",
-        "first_seen_days_ago"
+        "domain_age_hours", "asn", "current_ip_count",
+        "registrant_country_risk", "registrar_risk_score"
     ]
 
     graph = [
@@ -145,7 +148,7 @@ def test_feature_completeness():
     if missing:
         print(f"[FAIL] MISSING FEATURES: {missing}")
     else:
-        print("[PASS] All 31 features are present in the output")
+        print(f"[PASS] All {len(feature_names)} features are present in the output")
 
     # Check for placeholder values
     placeholders = []
@@ -163,7 +166,7 @@ def test_feature_completeness():
             print(f"  - {p}")
 
     print(f"\n[PASS] Feature extraction pipeline is complete")
-    print(f"[PASS] All 31 features are implemented and populated")
+    print(f"[PASS] All {len(feature_names)} features are implemented and populated")
 
     # Display sample values
     print("\n" + "=" * 60)
