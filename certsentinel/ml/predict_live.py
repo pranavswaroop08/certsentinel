@@ -36,8 +36,16 @@ from ml.feature_contract import MODEL_A_FEATURES, MODEL_B_FEATURES  # noqa: E402
 from ml.model_b_anomaly import ModelB  # noqa: E402
 
 MODEL_DIR = os.path.join(_ROOT, "data", "models")
-MODEL_A_PATH = os.path.join(MODEL_DIR, "model_a.json")
-MODEL_A_CONTRACT = os.path.join(MODEL_DIR, "model_a_contract.json")
+
+# Canonical Model A variant used for inference. "matched" is the
+# confound-controlled model (within-TLD matched corpus): its accuracy is
+# content-driven, not inflated by the TLD shortcut — the honest, defensible
+# model. Override with env MODEL_A_TAG (e.g. "" for the original 2k model,
+# "naive" for the confound-retained one) if needed.
+MODEL_A_TAG = os.environ.get("MODEL_A_TAG", "matched")
+_suffix = f"_{MODEL_A_TAG}" if MODEL_A_TAG else ""
+MODEL_A_PATH = os.path.join(MODEL_DIR, f"model_a{_suffix}.json")
+MODEL_A_CONTRACT = os.path.join(MODEL_DIR, f"model_a{_suffix}_contract.json")
 
 DEFAULT_ALPHA = 0.7
 
