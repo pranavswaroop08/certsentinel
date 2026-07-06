@@ -20,7 +20,9 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
-from sklearn.metrics import f1_score, precision_score, recall_score, confusion_matrix
+from sklearn.metrics import (
+    f1_score, precision_score, recall_score, confusion_matrix, roc_auc_score,
+)
 
 from dataset import get_dataloaders
 from char_transformer_smoketest import CharTransformer
@@ -43,6 +45,7 @@ LR           = 3e-4
 WEIGHT_DECAY = 0.01
 BATCH_SIZE   = 256
 EPOCHS       = 20
+EARLY_STOP_PATIENCE = 4   # stop if val AUC doesn't improve for N epochs
 WARMUP_STEPS = 500
 THRESHOLD    = 0.5   # sigmoid threshold for binary prediction
 
@@ -71,11 +74,13 @@ def get_cosine_schedule_with_warmup(optimizer, warmup_steps: int, total_steps: i
 # Metrics
 # ---------------------------------------------------------------------------
 
-def compute_metrics(all_labels, all_preds):
+def compute_metrics(all_labels, all_preds, all_probs):
     """
-    Compute F1, precision, recall, and FPR from flat lists of labels and predictions.
-    FPR = FP / (FP + TN)  — fraction of benign domains flagged as phishing.
+    Compute AUC, F1, precision, recall, and FPR.
+    AUC is threshold-free (the metric comparable to Model A's 0.70); the rest
+    are at THRESHOLD. FPR = FP / (FP + TN) — fraction of benign flagged.
     """
+    auc       = roc_auc_score(all_labels, all_probs) if len(set(all_labels)) > 1 else float("nan")
     f1        = f1_score(all_labels, all_preds, zero_division=0)
     precision = precision_score(all_labels, all_preds, zero_division=0)
     recall    = recall_score(all_labels, all_preds, zero_division=0)
@@ -83,7 +88,7 @@ def compute_metrics(all_labels, all_preds):
     tn, fp, fn, tp = confusion_matrix(all_labels, all_preds, labels=[0, 1]).ravel()
     fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
 
-    return f1, precision, recall, fpr
+    return auc, f1, precision, recall, fpr
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +107,7 @@ def run_epoch(model, loader, criterion, optimizer=None, scheduler=None):
     total_loss  = 0.0
     all_labels  = []
     all_preds   = []
+    all_probs   = []
 
     context = torch.enable_grad() if is_train else torch.no_grad()
 
@@ -127,11 +133,12 @@ def run_epoch(model, loader, criterion, optimizer=None, scheduler=None):
             preds = (probs >= THRESHOLD).long().cpu().tolist()
             all_labels.extend(labels.long().cpu().tolist())
             all_preds.extend(preds)
+            all_probs.extend(probs.detach().cpu().tolist())
 
-    avg_loss              = total_loss / len(loader)
-    f1, prec, rec, fpr    = compute_metrics(all_labels, all_preds)
+    avg_loss                   = total_loss / len(loader)
+    auc, f1, prec, rec, fpr    = compute_metrics(all_labels, all_preds, all_probs)
 
-    return avg_loss, f1, prec, rec, fpr
+    return avg_loss, auc, f1, prec, rec, fpr
 
 
 # ---------------------------------------------------------------------------
@@ -163,34 +170,43 @@ def train():
     print(f"Warmup steps         : {WARMUP_STEPS}")
     print(f"Steps per epoch      : {len(train_loader)}\n")
 
-    best_val_f1 = 0.0
+    best_val_auc = 0.0
+    epochs_since_improve = 0
 
     for epoch in range(1, EPOCHS + 1):
 
-        train_loss, train_f1, train_prec, train_rec, train_fpr = run_epoch(
+        train_loss, train_auc, train_f1, train_prec, train_rec, train_fpr = run_epoch(
             model, train_loader, criterion, optimizer, scheduler
         )
 
-        val_loss, val_f1, val_prec, val_rec, val_fpr = run_epoch(
+        val_loss, val_auc, val_f1, val_prec, val_rec, val_fpr = run_epoch(
             model, val_loader, criterion
         )
 
         print(
             f"Epoch {epoch:02d}/{EPOCHS} | "
-            f"Train loss: {train_loss:.4f}  F1: {train_f1:.4f}  FPR: {train_fpr:.4f} | "
-            f"Val   loss: {val_loss:.4f}  F1: {val_f1:.4f}  FPR: {val_fpr:.4f}"
+            f"Train AUC: {train_auc:.4f}  F1: {train_f1:.4f} | "
+            f"Val AUC: {val_auc:.4f}  F1: {val_f1:.4f}  FPR: {val_fpr:.4f}"
         )
 
-        # Save best checkpoint by val F1
-        if val_f1 > best_val_f1:
-            best_val_f1 = val_f1
+        # Select the checkpoint on val AUC (threshold-free, comparable to Model A)
+        if val_auc > best_val_auc:
+            best_val_auc = val_auc
+            epochs_since_improve = 0
             torch.save({
                 "epoch":       epoch,
                 "model_state": model.state_dict(),
+                "val_auc":     val_auc,
                 "val_f1":      val_f1,
                 "val_fpr":     val_fpr,
             }, CHECKPOINT)
-            print(f"  ✓ Saved checkpoint (val F1: {val_f1:.4f})")
+            print(f"  ✓ Saved checkpoint (val AUC: {val_auc:.4f})")
+        else:
+            epochs_since_improve += 1
+            if epochs_since_improve >= EARLY_STOP_PATIENCE:
+                print(f"  early stop: val AUC no improvement for "
+                      f"{EARLY_STOP_PATIENCE} epochs (best {best_val_auc:.4f})")
+                break
 
     # ---------------------------------------------------------------------------
     # Final evaluation on test set using best checkpoint
@@ -199,10 +215,11 @@ def train():
     checkpoint = torch.load(CHECKPOINT, map_location=DEVICE)
     model.load_state_dict(checkpoint["model_state"])
 
-    test_loss, test_f1, test_prec, test_rec, test_fpr = run_epoch(
+    test_loss, test_auc, test_f1, test_prec, test_rec, test_fpr = run_epoch(
         model, test_loader, criterion
     )
 
+    print(f"Test AUC       : {test_auc:.4f}  (compare to Model A honest 0.70)")
     print(f"Test loss      : {test_loss:.4f}")
     print(f"Test F1        : {test_f1:.4f}")
     print(f"Test Precision : {test_prec:.4f}")
