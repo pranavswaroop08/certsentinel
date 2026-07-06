@@ -30,8 +30,14 @@ from char_transformer_smoketest import CharTransformer
 # Config
 # ---------------------------------------------------------------------------
 
-CSV_PATH    = r"C:\Users\Naveen\Documents\pes\ccncs\implementation\certsentinel\data\raw\domains_balanced.csv"
-CHECKPOINT  = "best_char_transformer.pt"
+# Frozen, string-normalized v2 corpus (registrable domains, TLD-matched).
+# NOT data/raw/domains_balanced.csv — that file carries the source-format
+# artifact (benign mean len 12.3 vs phishing 27.2), which a char model would
+# trivially learn as "long -> phishing" and then collapse in production. The
+# v2 corpus reduces both classes to the registrable so the transformer has to
+# learn sequence structure, not string length. See ml/build_model_a_corpus_v2.
+CSV_PATH    = r"C:\Users\Naveen\Documents\pes\ccncs\implementation\certsentinel\data\processed\model_a_v2_tld_corpus.csv"
+CHECKPOINT  = "best_char_transformer_v2_tld.pt"
 
 LR           = 3e-4
 WEIGHT_DECAY = 0.01
