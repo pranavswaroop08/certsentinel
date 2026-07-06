@@ -119,8 +119,11 @@ On the aliveness-matched multimodal set:
 
 ## 6. Prerequisites to verify before collecting (tomorrow, quick)
 
-- [ ] A working **live X.509 fetch+parse** path (`parsing/test_x509live.py`
-      suggests one exists — confirm it returns issuer/validity/SAN for a live host).
+- [x] A working **live X.509 fetch+parse** path — **built and verified**:
+      `parsing/live_cert.py::fetch_live_cert_der` (non-verifying TLS, SNI,
+      timeout-bounded) → `x509_parser.parse_certificate`. Smoke-tested on a live
+      host (returns issuer/validity/SAN) and a dead host (`alive=False`, no hang).
+      `probe(host).alive` is the class-blind liveness gate for §3.2.
 - [ ] `extract_live_features.py` runs end-to-end with enrichment ON on a small
       custom input list (not just the CT stream) — `--limit 50` smoke test.
 - [ ] A recent phishing feed source wired (OpenPhish/URLhaus **online** feed, not
