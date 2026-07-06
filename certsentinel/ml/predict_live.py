@@ -5,10 +5,14 @@ Emits a single infra_score per domain from the two-model split:
 
     infra_score = alpha * p_lex + (1 - alpha) * s_infra          (alpha = 0.7)
 
-  * p_lex   — Model A (supervised threat-intel classifier). The 10 features
-              are RECOMPUTED from the domain string via the shared
-              features.feature_builder.build_model_a_features, never read from
-              a possibly-stale live CSV, so training and inference are identical.
+  * p_lex   — Model A (supervised threat-intel classifier). Each live host is
+              first reduced to its registrable domain via the SHARED
+              ml.build_model_a_corpus_v2.to_registrable (the exact function
+              the v2 corpus was built with), THEN the 10 features are
+              recomputed via features.feature_builder.build_model_a_features.
+              Both the normalization and the featurization are byte-identical
+              to training, so the string the model scores matches what it
+              learned on (no raw-hostname vs registrable skew).
   * s_infra — Model B (unsupervised cert/graph anomaly) over the 11 live
               cert/graph columns.
 
@@ -34,15 +38,20 @@ sys.path.insert(0, _ROOT)
 from features.feature_builder import build_model_a_features  # noqa: E402
 from ml.feature_contract import MODEL_A_FEATURES, MODEL_B_FEATURES  # noqa: E402
 from ml.model_b_anomaly import ModelB  # noqa: E402
+from ml.build_model_a_corpus_v2 import to_registrable  # noqa: E402
 
 MODEL_DIR = os.path.join(_ROOT, "data", "models")
 
-# Canonical Model A variant used for inference. "matched" is the
-# confound-controlled model (within-TLD matched corpus): its accuracy is
-# content-driven, not inflated by the TLD shortcut — the honest, defensible
-# model. Override with env MODEL_A_TAG (e.g. "" for the original 2k model,
-# "naive" for the confound-retained one) if needed.
-MODEL_A_TAG = os.environ.get("MODEL_A_TAG", "matched")
+# Canonical Model A variant used for inference. "v2_tld" is the
+# string-normalized, confound-controlled model: both the source-format
+# artifact (URL-derived hostnames vs bare registrables) and the TLD shortcut
+# are removed, so its accuracy (AUC ~0.70; ~0.62 with length also matched in
+# the v2_tld_len variant) is the honest, defensible number rather than a
+# measurement of preprocessing. It trains on REGISTRABLE domains, so inference
+# must normalize each live host to its registrable first (see predict()).
+# Override with env MODEL_A_TAG ("v2_tld_len" for the conservative floor,
+# "matched" for the deprecated format-inflated v1 model) if needed.
+MODEL_A_TAG = os.environ.get("MODEL_A_TAG", "v2_tld")
 _suffix = f"_{MODEL_A_TAG}" if MODEL_A_TAG else ""
 MODEL_A_PATH = os.path.join(MODEL_DIR, f"model_a{_suffix}.json")
 MODEL_A_CONTRACT = os.path.join(MODEL_DIR, f"model_a{_suffix}_contract.json")
@@ -72,8 +81,12 @@ def predict(df: pd.DataFrame, alpha: float = DEFAULT_ALPHA, explain: bool = True
 
     domains = df["domain"].astype(str)
 
-    # ---- Model A: recompute threat-intel features, predict p_lex ----
-    A = domains.apply(build_model_a_features).apply(pd.Series)[MODEL_A_FEATURES]
+    # ---- Model A: normalize host -> registrable, then featurize + predict ----
+    # v2 models train on registrable domains, so we must reduce each live host
+    # the same way before featurizing. Fall back to the stripped host if a host
+    # has no registrable (raw IP, single-label) so we never crash / skip a row.
+    registrable = domains.map(lambda h: to_registrable(h) or h.strip().lower())
+    A = registrable.apply(build_model_a_features).apply(pd.Series)[MODEL_A_FEATURES]
     booster = _load_model_a()
     dmat = xgb.DMatrix(A.to_numpy(), feature_names=MODEL_A_FEATURES)
     p_lex = booster.predict(dmat)  # binary:logistic -> P(phishing)
@@ -87,6 +100,7 @@ def predict(df: pd.DataFrame, alpha: float = DEFAULT_ALPHA, explain: bool = True
 
     out = pd.DataFrame({
         "domain": domains.values,
+        "registrable": registrable.values,  # what Model A actually scored
         "p_lex": np.round(p_lex, 4),
         "s_infra": np.round(s_infra, 4),
         "infra_score": np.round(infra_score, 4),

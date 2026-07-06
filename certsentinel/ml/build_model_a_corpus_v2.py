@@ -74,10 +74,18 @@ _LDH = set("abcdefghijklmnopqrstuvwxyz0123456789-.")
 # Stage 1+2: normalize + filter (single pass, counted)
 # ---------------------------------------------------------------------------
 
-def normalize_registrable(raw: str, counters: Counter) -> str | None:
+def to_registrable(raw: str, counters: Counter | None = None) -> str | None:
+    """Reduce a raw host/URL to its registrable domain via the PSL.
+
+    This is the SHARED normalization used at both corpus-build time and live
+    inference (ml/predict_live.py), so the string a model trains on and the
+    string it scores are produced by byte-identical code. Pass `counters` at
+    build time for the filtered-row diagnostics; omit it at inference.
+    """
     s = str(raw).strip().lower()
     if not s:
-        counters["empty"] += 1
+        if counters is not None:
+            counters["empty"] += 1
         return None
     if "://" in s:
         s = s.split("://", 1)[1]
@@ -85,13 +93,22 @@ def normalize_registrable(raw: str, counters: Counter) -> str | None:
     ext = _EXTRACT(s)
     reg = ext.top_domain_under_public_suffix
     if not reg:
-        counters["no_registrable"] += 1  # IPs, single-label, suffix-only
+        if counters is not None:
+            counters["no_registrable"] += 1  # IPs, single-label, suffix-only
         return None
     if not set(reg) <= _LDH or reg.startswith("-") or ".." in reg:
-        counters["non_ldh"] += 1
+        if counters is not None:
+            counters["non_ldh"] += 1
         return None
-    counters["kept"] += 1
+    if counters is not None:
+        counters["kept"] += 1
     return reg
+
+
+# Back-compat alias: the corpus build calls this with a required counters arg,
+# so the frozen manifest's filter_counts reproduce byte-for-byte.
+def normalize_registrable(raw: str, counters: Counter) -> str | None:
+    return to_registrable(raw, counters)
 
 
 # ---------------------------------------------------------------------------
