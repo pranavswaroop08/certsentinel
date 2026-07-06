@@ -1,11 +1,24 @@
 # Model A — The XGBoost Classifier (Complete Reference)
 
+> ⚠️ **PARTIALLY SUPERSEDED (mechanism valid, numbers stale).** The XGBoost
+> *mechanism*, configuration, and feature descriptions below still hold. The
+> **performance numbers and corpus description do not** — they describe the
+> deprecated v1 model (`model_a.json`, 2,001 URL-derived domains, AUC 0.863,
+> TLD ≈ 62% of gain), which was later shown to be inflated by a source-format
+> confound. The canonical model is now **`model_a_v2_tld.json`** trained on
+> normalized registrable domains: **AUC 0.696** (0.616 with length also matched),
+> TLD ≈ 8% of gain. Inference now normalizes each host to its registrable
+> first. For the honest numbers, the confound and its removal, and the
+> registrable-scope consequence, read
+> [`confound_control_study.md`](confound_control_study.md) first. Sections 7
+> (results) and 10 (inference) below are the stale parts.
+
 This document explains the XGBoost model in CertSentinel Stage 4B end to end:
 what it is, how gradient boosting actually works, the exact configuration, the
 10 features it reads, how it's trained, what it learned, how it makes a single
-prediction, and how it's used at inference. Every number here comes from the
-current trained model (`data/models/model_a.json`), reproduced with
-`random_state=42`.
+prediction, and how it's used at inference. The **v1** numbers here come from
+`data/models/model_a.json` (seed 42); see the banner above for the canonical v2
+figures.
 
 > Model A is one half of the Stage 4B two-model split. It outputs `p_lex`
 > (phishing probability). The other half, Model B, is an unsupervised
