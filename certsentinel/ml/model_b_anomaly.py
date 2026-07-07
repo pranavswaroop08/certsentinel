@@ -1,10 +1,27 @@
 """
 model_b_anomaly.py — unsupervised cert/graph anomaly scorer (Model B).
 
-The 10 certificate/graph features are constant defaults in the labelled corpus,
+The 9 certificate/graph features are constant defaults in the labelled corpus,
 so they cannot be learned supervised. On the live CT stream they carry real,
 varied signal, so Model B scores them as an anomaly against the live baseline
 and emits s_infra in [0, 1].
+
+Population contract (2026-07 audit — the part that bit us):
+Several graph features (graph_component_size, asn_domain_count, shared_ip_count,
+ns_degree) are counts WITHIN a collection run, so their scale follows run size:
+a 3,000-domain crawl produces components thousands of nodes large while a
+900-row CT snapshot tops out at ~80. A frozen baseline is therefore only
+commensurable with batches drawn from the SAME collection context. Scoring a
+foreign batch against it made *benign* CDN-hosted domains the "anomalies"
+(s_infra inverted, AUC 0.39 vs labels). Consequently:
+
+  * score() SELF-CALIBRATES by default on batches of >= RECALIBRATE_MIN rows:
+    the forest + percentile supports are refit on the batch itself, so s_infra
+    means "anomalous within this population" — run-scale cancels out. This is
+    label-free, so there is no leakage.
+  * Small batches (streaming / single rows) are scored against the stored
+    baseline, which is only valid when they come from the same live stream the
+    baseline was fit on. That is the designed production mode.
 
 Design (per the Stage 4B spec, revised after review):
   * Inputs are RAW features only — no hand-built composites. A pre-composited
@@ -61,13 +78,36 @@ _TOP_REASONS = 3
 # the live baseline (beyond p95 / below p5).
 _REASON_PCT_HI = 95.0
 _REASON_PCT_LO = 5.0
+# Batches at least this large are self-calibrated (forest + supports refit on
+# the batch), because run-scale graph features make a frozen baseline
+# incommensurable across collection contexts (see module docstring).
+RECALIBRATE_MIN = 200
+
+_BOOL_STRINGS = {"True": 1, "False": 0, "true": 1, "false": 0, "TRUE": 1, "FALSE": 0}
 
 
 def _matrix(df: pd.DataFrame) -> pd.DataFrame:
-    """Coerce the Model B feature columns to numeric, in contract order."""
+    """Coerce the Model B feature columns to numeric, in contract order.
+
+    Boolean-typed and boolean-string columns map to 1/0 explicitly. Any OTHER
+    non-numeric value is coerced to NaN with a loud stderr warning — a silently
+    NaN'd column would be imputed to the baseline median downstream, i.e. the
+    feature dies while everything keeps running."""
     out = pd.DataFrame(index=df.index)
     for c in MODEL_B_FEATURES:
-        out[c] = pd.to_numeric(df[c], errors="coerce") if c in df.columns else np.nan
+        if c not in df.columns:
+            out[c] = np.nan
+            continue
+        col = df[c]
+        if col.dtype == object:
+            col = col.map(lambda v: _BOOL_STRINGS.get(v, v))
+        num = pd.to_numeric(col, errors="coerce")
+        coerced = int(num.isna().sum()) - int(pd.isna(col).sum())
+        if coerced > 0:
+            print(f"[model_b] WARNING: {coerced} non-numeric value(s) in '{c}' "
+                  f"coerced to NaN (will be median-imputed — check the upstream writer)",
+                  file=sys.stderr)
+        out[c] = num
     return out
 
 
@@ -167,22 +207,53 @@ class ModelB:
             pct.loc[Xt[c].isna(), c] = np.nan
         return pct
 
-    def score(self, df: pd.DataFrame) -> pd.DataFrame:
+    def score(self, df: pd.DataFrame, recalibrate: bool | None = None) -> pd.DataFrame:
+        """Score a batch. `recalibrate=None` (default) self-calibrates on the
+        batch when it has >= RECALIBRATE_MIN rows (see module docstring); pass
+        True/False to force. Raises if NONE of the contract features are
+        present — a fully featureless frame must fail loudly, not score as
+        'perfectly normal'."""
+        present = [c for c in MODEL_B_FEATURES if c in df.columns]
+        if not present:
+            raise ValueError(
+                "Model B: none of the contract features are present in the "
+                f"input frame (expected some of {MODEL_B_FEATURES})"
+            )
+
+        if recalibrate is None:
+            recalibrate = len(df) >= RECALIBRATE_MIN
+        if recalibrate and len(df) >= 2:
+            # Refit forest + supports on this batch (no labels involved), then
+            # score against the batch itself: anomaly WITHIN this population.
+            ref = ModelB.fit(df)
+            out = ref.score(df, recalibrate=False)
+            out["method"] = "isolation_forest_recalibrated"
+            return out
+
         Xt = _transform(_matrix(df))
         z = _zscores(Xt, self.baseline)
         max_abs_z = z.abs().max(axis=1).to_numpy()
         pct = self._feature_percentiles(Xt)
+        # Rows with NO feature data at all: never let median-imputation turn
+        # them into confident "normal" — emit NaN so downstream sees the hole.
+        no_data = Xt.isna().all(axis=1).to_numpy()
 
         if self.iso is not None and self.anomaly_support is not None:
             Xi = Xt.fillna(pd.Series({c: self.baseline[c]["median"] for c in MODEL_B_FEATURES}))
             anomaly_raw = -self.iso.score_samples(Xi)
-            # empirical percentile of this anomaly score vs the training support
-            ranks = np.searchsorted(self.anomaly_support, anomaly_raw, side="right")
-            s_infra = ranks / max(len(self.anomaly_support), 1)
+            # empirical percentile vs the training support — midpoint of
+            # left/right ranks, the same tie convention as the per-feature
+            # explanation percentiles.
+            n_sup = max(len(self.anomaly_support), 1)
+            left = np.searchsorted(self.anomaly_support, anomaly_raw, side="left")
+            right = np.searchsorted(self.anomaly_support, anomaly_raw, side="right")
+            s_infra = (left + right) / (2.0 * n_sup)
             method = "isolation_forest"
         else:
             s_infra = _z_aggregate_to_unit(max_abs_z)
             method = "zscore_fallback"
+
+        s_infra = np.where(no_data, np.nan, s_infra)
 
         # human-readable reasons: features in the outer tails of the baseline,
         # reported as percentiles (calibrated for any distribution shape)
@@ -244,10 +315,17 @@ class ModelB:
         iso_path = os.path.join(model_dir, "model_b_isoforest.joblib")
         if joblib is not None and os.path.exists(iso_path):
             saved = joblib.load(iso_path)
-            if saved.get("features") == MODEL_B_FEATURES:
-                iso = saved.get("iso")
-                support = saved.get("anomaly_support")
-                feature_support = saved.get("feature_support")
+            # Same contract rule as the baseline JSON above: drift must raise,
+            # not silently drop the forest and degrade to the z-score fallback.
+            if saved.get("features") != MODEL_B_FEATURES:
+                raise ValueError(
+                    "Model B forest contract drift: joblib features != "
+                    "feature_contract. Refit required.\n"
+                    f" saved: {saved.get('features')}\n code:  {MODEL_B_FEATURES}"
+                )
+            iso = saved.get("iso")
+            support = saved.get("anomaly_support")
+            feature_support = saved.get("feature_support")
         return cls(iso, baseline, support, feature_support)
 
 

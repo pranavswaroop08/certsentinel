@@ -29,11 +29,15 @@ Design decisions encoded here (do not change one side without the other):
     features.feature_builder.build_model_a_features (shared by training and
     inference).
 
-  * MODEL_B_FEATURES are the 11 certificate/graph features. In the labelled
+  * MODEL_B_FEATURES are the 9 certificate/graph features. In the labelled
     corpus they are constant defaults (no cert parsed, no graph pass), so a
     supervised model cannot learn from them; on the LIVE stream they carry
     real, varied signal and are scored by an unsupervised anomaly model
-    instead (see ml/model_b_anomaly.py).
+    instead (see ml/model_b_anomaly.py). Every Model B feature must be a
+    PER-DOMAIN property: a run-global statistic (identical for every row of a
+    collection) carries zero discriminative information and shifts the whole
+    batch's anomaly score by the accident of run size — that is how
+    issuer_diversity_score was removed (2026-07-07 Model B audit).
 
   * The 5 enrichment features and the pattern statistics are computed and
     stored in the on-disk FeatureVector for downstream campaign clustering /
@@ -73,14 +77,21 @@ MODEL_B_FEATURES: list[str] = [
     "validity_days",
     "wildcard_present",
     "hours_since_issuance",
-    "issuer_diversity_score",
-    # graph-derived
+    # graph-derived (per-domain; see run-scale caveat in model_b_anomaly.py)
     "ns_degree",
     "shared_ip_count",
     "cert_reuse_partner_count",
     "graph_component_size",
     "asn_domain_count",
 ]
+
+# issuer_diversity_score is deliberately NOT a Model B input: it is a run-GLOBAL
+# tracker statistic (RuntimeTracker.get_issuer_diversity_score takes no domain),
+# so within one collection it is a constant — zero per-domain information — while
+# ACROSS collections it moves the entire batch's anomaly score by run
+# composition. In the Jul 2026 audit it appeared at p97+ as the top "reason" for
+# nearly every domain in infra_scores.csv. It remains in the on-disk
+# FeatureVector for analysts; it must not re-enter this list.
 
 # Rationale for excluding `free_cert_risk_combo`: it is the hand-built boolean
 # (is_letsencrypt AND wildcard AND tld_risk>=0.7). Feeding a pre-composited

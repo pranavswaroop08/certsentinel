@@ -1,0 +1,58 @@
+{
+  "features": [
+    "issuer_is_letsencrypt",
+    "validity_days",
+    "wildcard_present",
+    "hours_since_issuance",
+    "ns_degree",
+    "shared_ip_count",
+    "cert_reuse_partner_count",
+    "graph_component_size",
+    "asn_domain_count"
+  ],
+  "log_features": [
+    "asn_domain_count",
+    "cert_reuse_partner_count",
+    "graph_component_size",
+    "ns_degree",
+    "shared_ip_count"
+  ],
+  "baseline": {
+    "issuer_is_letsencrypt": {
+      "median": 0.0,
+      "sigma": 0.4010596739388233
+    },
+    "validity_days": {
+      "median": 89.0,
+      "sigma": 122.61190269388263
+    },
+    "wildcard_present": {
+      "median": 0.0,
+      "sigma": 0.31930147598657893
+    },
+    "hours_since_issuance": {
+      "median": 6624.767262316667,
+      "sigma": 9819.291844856272
+    },
+    "ns_degree": {
+      "median": 0.0,
+      "sigma": 0.7145426546960315
+    },
+    "shared_ip_count": {
+      "median": 0.0,
+      "sigma": 0.7564783280181461
+    },
+    "cert_reuse_partner_count": {
+      "median": 0.6931471805599453,
+      "sigma": 1.0276600098981747
+    },
+    "graph_component_size": {
+      "median": 2.1972245773362196,
+      "sigma": 0.7573500697954575
+    },
+    "asn_domain_count": {
+      "median": 1.791759469228055,
+      "sigma": 1.5440595148202316
+    }
+  }
+}
