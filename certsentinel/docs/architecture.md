@@ -304,10 +304,10 @@ extracted from the parsed cert / enrichment. Live extraction:
 Frozen in [`ml/feature_contract.py`](../ml/feature_contract.py). Three
 disjoint sets go to three consumers so no signal double-counts:
 
-| Group | Consumer | Contents (10 + 10 + 9 = 29 active + 9 unused freeze) |
+| Group | Consumer | Contents (10 + 9 + 9 = 28 active + 10 unused freeze) |
 |---|---|---|
 | `MODEL_A_FEATURES` (10) | Model A (XGBoost) | Threat-intel signals that need an external list to compute: `tld_risk_score`, `tld_category`, `brand_keyword_present`, `brand_in_subdomain`, `edit_distance`, `brand_edit_min_normalized`, `char_substitution_count`, `homograph_confusable_count`, `suspicious_keyword_count`, `registrable_domain_in_wordlist` |
-| `MODEL_B_FEATURES` (10) | Model B (IsolationForest) | Raw cert + graph observations: `issuer_is_letsencrypt`, `validity_days`, `wildcard_present`, `hours_since_issuance`, `issuer_diversity_score`, `ns_degree`, `shared_ip_count`, `cert_reuse_partner_count`, `graph_component_size`, `asn_domain_count` |
+| `MODEL_B_FEATURES` (9) | Model B (IsolationForest) | Raw cert + graph observations: `issuer_is_letsencrypt`, `validity_days`, `wildcard_present`, `hours_since_issuance`, `ns_degree`, `shared_ip_count`, `cert_reuse_partner_count`, `graph_component_size`, `asn_domain_count`. (`issuer_diversity_score` was removed in the Jul 2026 audit: it is a run-global tracker statistic — constant within a collection — so it carried no per-domain signal and dominated explanations spuriously.) |
 | `TRANSFORMER_SIDE_FEATURES` (9) | Char-transformer `[CLS]` head | Pattern statistics computable from characters alone: `entropy`, `digit_ratio`, `domain_length`, `hyphen_count`, `vowel_ratio`, `subdomain_depth`, `digit_letter_transitions`, `max_consonant_run`, `subdomain_entropy` |
 
 The remaining FeatureVector columns (e.g. `san_count`, `asn`,

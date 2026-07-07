@@ -168,12 +168,21 @@ duplicate the transformer's job.
 
 ## 3. Model B — the unsupervised cert/graph anomaly scorer
 
-The 10 features Model A never sees:
+The 9 features Model A never sees:
 
-- **Certificate metadata (5):** `issuer_is_letsencrypt`, `validity_days`,
-  `wildcard_present`, `hours_since_issuance`, `issuer_diversity_score`
+- **Certificate metadata (4):** `issuer_is_letsencrypt`, `validity_days`,
+  `wildcard_present`, `hours_since_issuance`
 - **Graph-derived (5):** `ns_degree`, `shared_ip_count`,
   `cert_reuse_partner_count`, `graph_component_size`, `asn_domain_count`
+
+> `issuer_diversity_score` was removed from Model B in the Jul 2026 audit. It
+> is a run-global tracker statistic (`get_issuer_diversity_score()` takes no
+> domain argument), so it is constant across every row of a collection run:
+> zero per-domain information, but it shifted whole batches' anomaly scores by
+> run composition and appeared as the top "reason" for nearly every domain.
+> It remains in the on-disk FeatureVector for analyst use only. The same audit
+> added batch self-calibration to `ModelB.score` because the remaining graph
+> counts scale with run size (see `ml/model_b_anomaly.py` docstring).
 
 Model B takes **raw features only — no hand-built composites**. The on-disk
 schema also carries `free_cert_risk_combo` (Let's Encrypt AND wildcard AND

@@ -13,8 +13,11 @@ Emits a single infra_score per domain from the two-model split:
               Both the normalization and the featurization are byte-identical
               to training, so the string the model scores matches what it
               learned on (no raw-hostname vs registrable skew).
-  * s_infra — Model B (unsupervised cert/graph anomaly) over the 11 live
-              cert/graph columns.
+  * s_infra — Model B (unsupervised cert/graph anomaly) over the 9 live
+              cert/graph columns. Batches >= 200 rows are self-calibrated
+              (anomaly within the batch population); smaller batches score
+              against the stored live baseline and are only meaningful when
+              drawn from the same stream it was fit on (model_b_anomaly.py).
 
 For each domain it also emits explanations consistent across both models:
 Model A SHAP top-3 signed contributions, and Model B top per-feature z-scores.
