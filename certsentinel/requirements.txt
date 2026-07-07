@@ -1,0 +1,43 @@
+# CertSentinel — Python dependencies
+#
+# INSTALL ORDER (torch first, then everything else):
+#
+#   1. Install PyTorch separately. Torch is NOT in this file because the
+#      right build depends on your hardware:
+#
+#        NVIDIA GPU (CUDA 12.1):
+#          python -m pip install torch --index-url https://download.pytorch.org/whl/cu121
+#
+#        NVIDIA GPU (CUDA 11.8, older driver):
+#          python -m pip install torch --index-url https://download.pytorch.org/whl/cu118
+#
+#        CPU only (laptop, dev, no GPU):
+#          python -m pip install torch
+#
+#   2. Install the rest of the pinned deps:
+#          python -m pip install -r requirements.txt
+#
+# Recommended: work inside a venv on shared machines
+#   python -m venv .venv
+#   .venv\Scripts\activate                 # Windows PowerShell
+#   source .venv/bin/activate              # Linux/macOS
+#
+# Verify GPU access after install:
+#   python -c "import torch; print('cuda:', torch.cuda.is_available())"
+
+# --- ML core ---
+xgboost>=2.0
+scikit-learn>=1.3
+shap>=0.44
+
+# --- data ---
+pandas>=2.0
+numpy>=1.24
+
+# --- domain parsing / normalization ---
+tldextract>=5.0        # Public Suffix List reduction (v2 corpus + live inference)
+cryptography>=42.0     # X.509 parse (parsing/x509_parser.py, parsing/live_cert.py)
+
+# --- enrichment (Stage 2) ---
+dnspython>=2.4         # DNS lookups (features/enrichment.py)
+requests>=2.31         # RDAP HTTP calls
