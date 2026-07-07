@@ -49,7 +49,22 @@ EARLY_STOP_PATIENCE = 4   # stop if val AUC doesn't improve for N epochs
 WARMUP_STEPS = 500
 THRESHOLD    = 0.5   # sigmoid threshold for binary prediction
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def _select_device():
+    # Integrated GPUs on Windows (Intel/AMD iGPU) don't expose CUDA. torch-directml
+    # routes PyTorch ops through DirectX 12 so any modern iGPU can be used.
+    # Install with: pip install torch-directml
+    try:
+        import torch_directml
+        if torch_directml.is_available():
+            return torch_directml.device()
+    except ImportError:
+        pass
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+DEVICE = _select_device()
 
 
 # ---------------------------------------------------------------------------
@@ -193,9 +208,12 @@ def train():
         if val_auc > best_val_auc:
             best_val_auc = val_auc
             epochs_since_improve = 0
+            # Move state to CPU before saving — DirectML tensors don't always
+            # serialize cleanly, and CPU checkpoints are portable across devices.
+            cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
             torch.save({
                 "epoch":       epoch,
-                "model_state": model.state_dict(),
+                "model_state": cpu_state,
                 "val_auc":     val_auc,
                 "val_f1":      val_f1,
                 "val_fpr":     val_fpr,
@@ -212,8 +230,9 @@ def train():
     # Final evaluation on test set using best checkpoint
     # ---------------------------------------------------------------------------
     print("\n--- Test set evaluation (best checkpoint) ---")
-    checkpoint = torch.load(CHECKPOINT, map_location=DEVICE)
+    checkpoint = torch.load(CHECKPOINT, map_location="cpu")
     model.load_state_dict(checkpoint["model_state"])
+    model.to(DEVICE)
 
     test_loss, test_auc, test_f1, test_prec, test_rec, test_fpr = run_epoch(
         model, test_loader, criterion
