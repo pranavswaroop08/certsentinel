@@ -1,0 +1,65 @@
+{
+  "built_utc": "2026-07-06T05:07:09.506190+00:00",
+  "seed": 42,
+  "sources": [
+    "C:\\Users\\Naveen\\documents\\pes\\ccncs\\implementation\\certsentinel\\data\\raw\\domains_raw.csv",
+    "C:\\Users\\Naveen\\documents\\pes\\ccncs\\implementation\\certsentinel\\data\\raw\\domains.csv"
+  ],
+  "filter_counts": {
+    "kept": 485730,
+    "no_registrable": 6154,
+    "non_ldh": 10
+  },
+  "cross_class_ambiguous_dropped": 772,
+  "psl": {
+    "tldextract_version": "5.3.1",
+    "private_section_included": true,
+    "suffix_list_source": "bundled snapshot (network fetch disabled)",
+    "bundled_snapshot_sha256": "b69315c085d53972724b8f2df111ffc329b0c84fe0a47d62c8c91655cc774a38"
+  },
+  "scope_note": "registrable-domain-intrinsic signal only; subdomain information deliberately removed (see module docstring)",
+  "corpora": {
+    "naive": {
+      "rows": 100240,
+      "per_class": 50120,
+      "gauges": {
+        "I_label_tld_bits": 0.4081,
+        "I_label_tld_pct_of_H": 40.81,
+        "auc_domain_length": 0.831,
+        "auc_char_entropy": 0.8096
+      },
+      "dataset_csv": "model_a_v2_naive_dataset.csv",
+      "dataset_sha256": "8b203bfd55b72b77589e6f3b9846c65637d07765df8c653e59e403d3aa8cfbe0",
+      "corpus_csv": "model_a_v2_naive_corpus.csv",
+      "corpus_sha256": "073148771c240622682f68ee4eaeccc4fc453739c05d2184e6e54bfb9b5c0642"
+    },
+    "tld": {
+      "rows": 89332,
+      "per_class": 44666,
+      "gauges": {
+        "I_label_tld_bits": 0.0,
+        "I_label_tld_pct_of_H": 0.0,
+        "auc_domain_length": 0.7051,
+        "auc_char_entropy": 0.6722
+      },
+      "dataset_csv": "model_a_v2_tld_dataset.csv",
+      "dataset_sha256": "6e76415203aa21e4c47721bb8a4f04f3a35b9f9828ed6d37cf5c1f76f1e521b6",
+      "corpus_csv": "model_a_v2_tld_corpus.csv",
+      "corpus_sha256": "c561f954016cc614e6ddedb3b7a254096184bad2ef03e2e9404d3759bb6e6ef0"
+    },
+    "tld_len": {
+      "rows": 79934,
+      "per_class": 39967,
+      "gauges": {
+        "I_label_tld_bits": 0.0,
+        "I_label_tld_pct_of_H": 0.0,
+        "auc_domain_length": 0.5042,
+        "auc_char_entropy": 0.51
+      },
+      "dataset_csv": "model_a_v2_tld_len_dataset.csv",
+      "dataset_sha256": "665243993e9c6e76a87cc99ca86cf753e9fc0033b9490baf5568c80e1cd55ed5",
+      "corpus_csv": "model_a_v2_tld_len_corpus.csv",
+      "corpus_sha256": "4f49b955332a0f818b6919d62d6e5c746713fe8f2bccc19d7ace13f99237b6d5"
+    }
+  }
+}
