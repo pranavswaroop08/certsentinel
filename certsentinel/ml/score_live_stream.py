@@ -1,0 +1,200 @@
+"""
+score_live_stream.py — live CT-stream scoring, end to end, no CSV round-trip.
+
+Wires the CT-log collector (datasets/collect_ct_live.py) directly into the
+Stage 7 three-signal combiner (ml/predict_live.py):
+
+    CT logs (Google/Cloudflare, RFC 6962 polling)
+      -> parse cert + filter infra domains          (collector, unchanged)
+      -> enrich + build 38-col FeatureVector        (collector, unchanged)
+      -> SUBSCRIBER hook: feature rows queue here   (in-process, no CSV read)
+      -> micro-batch every --interval seconds
+      -> predict(): lexical_score (CharTransformer) + p_lex (Model A)
+                    + s_infra (Model B) -> final_score (calibrated logistic
+                    fusion, frozen in fusion_measurement.json)
+      -> append JSONL + console alerts above --alert-threshold
+
+The collector's raw CSV logs KEEP being written (they feed the Model B
+baseline refits and the multi-day accumulation pool); what changed is that
+scoring no longer waits for a CSV to exist — every new cert is scored within
+one batch interval of hitting the CT log.
+
+Model B note: micro-batches are far below RECALIBRATE_MIN, so s_infra is
+scored against the stored live baseline — the designed streaming mode, and
+commensurable here because these batches come from the SAME CT stream the
+baseline was fit on.
+
+Alert threshold: the measured max-F1 threshold (0.2176) was chosen on a 17%
+phishing-rate eval set. On live CT traffic the base rate is orders of
+magnitude lower, so that threshold would fire constantly at terrible
+precision (measured Prec@1% ~= 0.02). Default is deliberately stricter (0.5);
+treat alerts as a triage feed, not verdicts.
+
+Run:  python ml/score_live_stream.py                  (stream forever, Ctrl+C to stop)
+      python ml/score_live_stream.py --max-batches 4  (smoke test: 4 batches then exit)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+
+import pandas as pd
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, _ROOT)
+
+from ml.predict_live import predict, DEFAULT_CHECKPOINT, _fusion_params  # noqa: E402
+from ml.feature_contract import MODEL_B_FEATURES  # noqa: E402
+import datasets.collect_ct_live as collector  # noqa: E402
+
+GRN, YEL, RED, GREY, RST, BOLD = "\033[92m", "\033[93m", "\033[91m", "\033[90m", "\033[0m", "\033[1m"
+
+_q: "queue.Queue[dict]" = queue.Queue(maxsize=10000)
+_running = True
+
+
+def _subscriber(feat_dict: dict) -> None:
+    """Collector-side hook: enqueue the feature row; drop (counted) if the
+    scorer can't keep up rather than blocking cert collection."""
+    try:
+        _q.put_nowait(feat_dict)
+    except queue.Full:
+        _subscriber.dropped += 1
+
+
+_subscriber.dropped = 0
+
+
+def _drain() -> list[dict]:
+    rows = []
+    try:
+        while True:
+            rows.append(_q.get_nowait())
+    except queue.Empty:
+        pass
+    return rows
+
+
+def main() -> None:
+    global _running
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    ap = argparse.ArgumentParser(description="Score the live CT stream with the fused three-signal stack.")
+    ap.add_argument("--interval", type=float, default=30.0,
+                    help="seconds between scoring micro-batches")
+    ap.add_argument("--alert-threshold", type=float, default=0.5,
+                    help="final_score at/above which a console alert fires")
+    ap.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
+    ap.add_argument("--out", default=os.path.join(_ROOT, "output", "live_scores.jsonl"))
+    ap.add_argument("--max-batches", type=int, default=0,
+                    help="stop after N scoring batches (0 = run forever)")
+    ap.add_argument("--explain", action="store_true",
+                    help="include Model A SHAP reasons (slower per batch)")
+    args = ap.parse_args()
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    fusion = _fusion_params()
+
+    print(f"{BOLD}{'=' * 60}{RST}")
+    print(f"{BOLD}  CertSentinel — live CT stream scoring (3-signal fusion){RST}")
+    print(f"{'=' * 60}")
+    print(f"  fusion    : logistic {fusion['weights']}  b={fusion['intercept']}")
+    print(f"  interval  : {args.interval:.0f}s   alert >= {args.alert_threshold}")
+    print(f"  output    : {args.out}")
+    print(f"{'-' * 60}\n")
+
+    # Warm the model caches BEFORE the stream starts so the first batch
+    # doesn't stack model loading on top of scoring.
+    print(f"{GREY}warming model caches ...{RST}")
+    warm = pd.DataFrame({"domain": ["example.com"],
+                         **{c: [0] for c in MODEL_B_FEATURES}})
+    predict(warm, explain=False, checkpoint=args.checkpoint)
+
+    # Start the collector: CSV logs keep appending; the subscriber feeds us.
+    collector.QUIET = True
+    collector.SUBSCRIBERS.append(_subscriber)
+    collector.init_outputs()
+    collector.start_polling()
+    print(f"{GREY}CT pollers started (Google x4, Cloudflare x2). "
+          f"First entries typically arrive within ~15-60s.{RST}\n")
+
+    def _stop(sig=None, frame=None):
+        global _running
+        _running = False
+
+    signal.signal(signal.SIGINT, _stop)
+
+    n_batches = n_scored = n_alerts = 0
+    t_start = time.time()
+
+    with open(args.out, "a", encoding="utf-8") as sink:
+        while _running:
+            time.sleep(args.interval)
+            rows = _drain()
+            if not rows:
+                print(f"{GREY}[{datetime.now(timezone.utc):%H:%M:%S}] no new domains this interval{RST}")
+                continue
+
+            df = pd.DataFrame(rows)
+            try:
+                scored = predict(df, explain=args.explain, checkpoint=args.checkpoint)
+            except Exception as e:
+                print(f"{RED}[SCORE_ERR]{RST} batch of {len(df)} failed: {e}")
+                continue
+
+            ts = datetime.now(timezone.utc).isoformat()
+            n_batches += 1
+            n_scored += len(scored)
+
+            for _, r in scored.iterrows():
+                alert = bool(r["final_score"] >= args.alert_threshold)
+                n_alerts += int(alert)
+                rec = {
+                    "ts": ts,
+                    "domain": r["domain"],
+                    "registrable": r["registrable"],
+                    "lexical_score": r["lexical_score"],
+                    "p_lex": r["p_lex"],
+                    "s_infra": r["s_infra"],
+                    "final_score": r["final_score"],
+                    "model_b_method": r["model_b_method"],
+                    "model_b_reasons": r["model_b_reasons"],
+                    "alert": alert,
+                }
+                if args.explain and "model_a_reasons" in scored.columns:
+                    rec["model_a_reasons"] = r["model_a_reasons"]
+                sink.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+
+                if alert:
+                    reasons = ", ".join(
+                        f"{x['feature']} p{x['percentile']}" for x in (r["model_b_reasons"] or [])
+                    ) or "-"
+                    print(f"  {RED}[ALERT]{RST} {str(r['domain'])[:50]:<52} "
+                          f"final={r['final_score']:.3f}  lex={r['lexical_score']:.3f} "
+                          f"p_lex={r['p_lex']:.3f} s_infra={r['s_infra']:.3f}  {GREY}{reasons}{RST}")
+            sink.flush()
+
+            top = scored["final_score"].max()
+            print(f"{GREY}[{datetime.now(timezone.utc):%H:%M:%S}] batch {n_batches}: "
+                  f"{len(scored)} domains scored, max final={top:.3f}, "
+                  f"alerts so far {n_alerts}, dropped {_subscriber.dropped}{RST}")
+
+            if args.max_batches and n_batches >= args.max_batches:
+                break
+
+    elapsed = max(time.time() - t_start, 1)
+    print(f"\n{BOLD}stopped{RST} — {n_scored:,} domains scored in {n_batches} batches "
+          f"({elapsed:.0f}s), {n_alerts} alerts, {_subscriber.dropped} dropped")
+    print(f"scores appended to {args.out}")
+
+
+if __name__ == "__main__":
+    main()

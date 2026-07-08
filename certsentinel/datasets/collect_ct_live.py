@@ -163,6 +163,16 @@ kept             = 0
 _seen_domains    = {}  # domain -> last_seen_timestamp
 _seen_lock       = threading.Lock()
 
+# ── SUBSCRIBERS ───────────────────────────────────────────────────────────
+# In-process consumers of live feature rows (e.g. ml/score_live_stream.py):
+# each callable receives the feat_dict right after it is written to CSV.
+# Exceptions are swallowed so a consumer bug can never kill collection.
+SUBSCRIBERS: list = []
+
+# Suppress the per-domain console feed (a scoring consumer usually owns the
+# console instead).
+QUIET = False
+
 # ── SQS INTEGRATION ────────────────────────────────────────────────────────
 ENABLE_SQS = os.environ.get("ENABLE_SQS", "false").lower() == "true"
 
@@ -539,6 +549,13 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
             writer_features.writerow(feat_dict)
             fout_features.flush()
 
+    if feat_dict:
+        for fn in SUBSCRIBERS:
+            try:
+                fn(feat_dict)
+            except Exception:
+                pass
+
     if ENABLE_SQS:
         with _sqs_buf_lock:
             _sqs_buf.append(row)
@@ -553,6 +570,9 @@ def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
         tags.append(f"{YEL}wildcard{RST}")
     if meta["san_count"] > 10:
         tags.append(f"{GREY}{meta['san_count']} SANs{RST}")
+
+    if QUIET:
+        return
 
     tag_str      = "  " + " ".join(tags) if tags else ""
     issuer_short = truncate(meta["cert_issuer"], 35)
@@ -679,7 +699,11 @@ def stop_handler(sig, frame):
     sys.exit(0)
 
 
-def run():
+def init_outputs():
+    """Open the append-mode CSV logs. Callable by external drivers
+    (ml/score_live_stream.py) that don't want run()'s console/signal setup —
+    the raw CSVs keep accumulating either way (they feed the Model B baseline
+    refits and the multi-day pool)."""
     global writer, fout, writer_features, fout_features
 
     os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
@@ -696,6 +720,17 @@ def run():
     if not features_exist:
         writer_features.writeheader()
 
+
+def start_polling():
+    """Start one daemon poll thread per CT log."""
+    for log in CT_LOGS:
+        t = threading.Thread(target=poll_log, args=(log,), daemon=True)
+        t.start()
+        time.sleep(0.15)
+
+
+def run():
+    init_outputs()
     signal.signal(signal.SIGINT, stop_handler)
 
     print(f"\n{BOLD}{'='*55}{RST}")
@@ -707,10 +742,7 @@ def run():
     print(f"  {CYN}LE{RST} = Let's Encrypt   {YEL}wildcard{RST} = wildcard cert")
     print(f"{BOLD}{'-'*55}{RST}\n")
 
-    for log in CT_LOGS:
-        t = threading.Thread(target=poll_log, args=(log,), daemon=True)
-        t.start()
-        time.sleep(0.15)
+    start_polling()
 
     print(f"\n  {GREY}Streaming live. CT logs update every ~15-60s.{RST}")
     print(f"  {GREY}{'domain':<57}  {'issuer':<37} {'days'}{RST}\n")

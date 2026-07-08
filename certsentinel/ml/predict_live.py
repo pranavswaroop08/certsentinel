@@ -1,7 +1,15 @@
 """
-predict_live.py — Stage 4B combiner / live inference.
+predict_live.py — Stage 4B/7 combiner / live inference.
 
-Emits a single infra_score per domain from the two-model split:
+Emits per-domain scores from the three-signal stack:
+
+    final_score = sigmoid(w_lex*lexical + w_A*p_lex + w_B*s_infra + b)
+
+where (w, b) are the logistic meta-learner coefficients calibrated on the
+aliveness-matched fusion eval set (ml/measure_fusion.py, frozen in
+data/processed/fusion_measurement.json) — deployment scores exactly what was
+measured. When no transformer checkpoint is supplied, falls back to the legacy
+two-model combiner:
 
     infra_score = alpha * p_lex + (1 - alpha) * s_infra          (alpha = 0.7)
 
@@ -61,21 +69,93 @@ MODEL_A_CONTRACT = os.path.join(MODEL_DIR, f"model_a{_suffix}_contract.json")
 
 DEFAULT_ALPHA = 0.7
 
+DEFAULT_CHECKPOINT = os.path.join(_ROOT, "models", "best_char_transformer_v2_tld.pt")
+FUSION_MEASUREMENT = os.path.join(_ROOT, "data", "processed", "fusion_measurement.json")
+# Fallback = the Jul 7 2026 calibration (n=2,954 aliveness-matched set), used
+# only if fusion_measurement.json is absent. Kept in sync by _fusion_params().
+_FUSION_FALLBACK = {
+    "weights": {"lexical_score": 2.1728, "p_lex": 1.1672, "s_infra": 0.5252},
+    "intercept": -3.4724,
+    "threshold": 0.2176,
+}
+
+# Lazy singletons so streaming callers can score micro-batches every few
+# seconds without reloading models from disk each time.
+_CACHE: dict = {}
+
+
+def _fusion_params() -> dict:
+    if "fusion" not in _CACHE:
+        params = _FUSION_FALLBACK
+        try:
+            with open(FUSION_MEASUREMENT, encoding="utf-8") as fh:
+                params = json.load(fh)["fusion_logistic"]
+        except (OSError, KeyError, json.JSONDecodeError):
+            pass
+        _CACHE["fusion"] = params
+    return _CACHE["fusion"]
+
+
+def transformer_scores(registrables: pd.Series, checkpoint: str = DEFAULT_CHECKPOINT) -> np.ndarray:
+    """sigmoid(logit) from the trained CharTransformer, on CPU (small batches —
+    no GPU needed, and CPU sidesteps DirectML op-coverage gaps). The single
+    canonical implementation: measure_fusion imports THIS function, so the
+    measured lexical_score and the deployed one are byte-identical."""
+    import torch
+    sys.path.insert(0, os.path.join(_ROOT, "models"))
+    from tokenizer import tokenize, PAD_ID
+    from char_transformer_smoketest import CharTransformer
+
+    key = ("transformer", checkpoint)
+    if key not in _CACHE:
+        model = CharTransformer()
+        ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model_state"])
+        model.eval()
+        _CACHE[key] = model
+    model = _CACHE[key]
+
+    ids = torch.tensor([tokenize(str(d)) for d in registrables], dtype=torch.long)
+    mask = ids != PAD_ID
+    out = np.empty(len(ids), dtype=np.float64)
+    with torch.no_grad():
+        for i in range(0, len(ids), 512):
+            logits = model(ids[i:i + 512], mask[i:i + 512])
+            out[i:i + 512] = torch.sigmoid(logits.squeeze(-1)).numpy()
+    return out
+
 
 def _load_model_a() -> xgb.Booster:
-    with open(MODEL_A_CONTRACT, encoding="utf-8") as fh:
-        contract = json.load(fh)
-    if contract["features"] != MODEL_A_FEATURES:
-        raise ValueError(
-            "Model A contract drift: saved feature order != feature_contract."
-            f"\n saved: {contract['features']}\n code:  {MODEL_A_FEATURES}"
-        )
-    booster = xgb.Booster()
-    booster.load_model(MODEL_A_PATH)
-    return booster
+    if "model_a" not in _CACHE:
+        with open(MODEL_A_CONTRACT, encoding="utf-8") as fh:
+            contract = json.load(fh)
+        if contract["features"] != MODEL_A_FEATURES:
+            raise ValueError(
+                "Model A contract drift: saved feature order != feature_contract."
+                f"\n saved: {contract['features']}\n code:  {MODEL_A_FEATURES}"
+            )
+        booster = xgb.Booster()
+        booster.load_model(MODEL_A_PATH)
+        _CACHE["model_a"] = booster
+    return _CACHE["model_a"]
 
 
-def predict(df: pd.DataFrame, alpha: float = DEFAULT_ALPHA, explain: bool = True) -> pd.DataFrame:
+def _load_model_b() -> ModelB:
+    if "model_b" not in _CACHE:
+        _CACHE["model_b"] = ModelB.load(MODEL_DIR)
+    return _CACHE["model_b"]
+
+
+def predict(
+    df: pd.DataFrame,
+    alpha: float = DEFAULT_ALPHA,
+    explain: bool = True,
+    checkpoint: str | None = None,
+) -> pd.DataFrame:
+    """Score a batch. With `checkpoint` set, adds the CharTransformer
+    lexical_score and the calibrated three-signal final_score; without it,
+    behaves as the legacy two-model combiner (measure_fusion uses that mode
+    and computes lexical_score itself)."""
     if "domain" not in df.columns:
         raise ValueError("input must contain a 'domain' column")
     missing_b = [c for c in MODEL_B_FEATURES if c not in df.columns]
@@ -95,8 +175,7 @@ def predict(df: pd.DataFrame, alpha: float = DEFAULT_ALPHA, explain: bool = True
     p_lex = booster.predict(dmat)  # binary:logistic -> P(phishing)
 
     # ---- Model B: s_infra ----
-    mb = ModelB.load(MODEL_DIR)
-    b_scored = mb.score(df)
+    b_scored = _load_model_b().score(df)
     s_infra = b_scored["s_infra"].to_numpy()
 
     infra_score = alpha * p_lex + (1.0 - alpha) * s_infra
@@ -110,6 +189,16 @@ def predict(df: pd.DataFrame, alpha: float = DEFAULT_ALPHA, explain: bool = True
         "model_b_method": b_scored["method"].values,
         "model_b_reasons": b_scored["reasons"].values,
     })
+
+    # ---- CharTransformer + calibrated fusion (Stage 7 combiner) ----
+    if checkpoint:
+        lex = transformer_scores(registrable, checkpoint)
+        fp = _fusion_params()
+        w, b = fp["weights"], fp["intercept"]
+        z = (w["lexical_score"] * lex + w["p_lex"] * p_lex
+             + w["s_infra"] * s_infra + b)
+        out["lexical_score"] = np.round(lex, 4)
+        out["final_score"] = np.round(1.0 / (1.0 + np.exp(-z)), 4)
 
     if explain:
         out["model_a_reasons"] = _model_a_reasons(booster, A)
@@ -140,16 +229,20 @@ def _model_a_reasons(booster: xgb.Booster, A: pd.DataFrame) -> list:
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    ap = argparse.ArgumentParser(description="Stage 4B combiner: emit infra_score per domain.")
+    ap = argparse.ArgumentParser(description="Stage 4B/7 combiner: emit fused scores per domain.")
     ap.add_argument("--input", default=os.path.join(_ROOT, "data", "raw", "ct_live_features.csv"))
     ap.add_argument("--out", default=os.path.join(_ROOT, "data", "processed", "infra_scores.csv"))
     ap.add_argument("--alpha", type=float, default=DEFAULT_ALPHA)
+    ap.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT,
+                    help="CharTransformer checkpoint; pass empty string for two-model mode")
     ap.add_argument("--no-explain", action="store_true")
     args = ap.parse_args()
 
     df = pd.read_csv(args.input)
-    print(f"scoring {len(df)} domains | alpha={args.alpha} (infra = {args.alpha}*p_lex + {1-args.alpha:.1f}*s_infra)")
-    scored = predict(df, alpha=args.alpha, explain=not args.no_explain)
+    mode = "3-signal calibrated fusion" if args.checkpoint else f"2-model alpha={args.alpha}"
+    print(f"scoring {len(df)} domains | {mode}")
+    scored = predict(df, alpha=args.alpha, explain=not args.no_explain,
+                     checkpoint=args.checkpoint or None)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     # serialise reason lists as JSON strings for CSV
@@ -160,16 +253,19 @@ def main() -> None:
     to_write.to_csv(args.out, index=False)
     print(f"wrote {args.out}")
 
-    s = scored["infra_score"]
-    print(f"\ninfra_score: min={s.min():.3f} median={s.median():.3f} "
+    score_col = "final_score" if "final_score" in scored.columns else "infra_score"
+    s = scored[score_col]
+    print(f"\n{score_col}: min={s.min():.3f} median={s.median():.3f} "
           f"p90={s.quantile(0.9):.3f} p99={s.quantile(0.99):.3f} max={s.max():.3f}")
     corr = scored[["p_lex", "s_infra"]].corr().iloc[0, 1]
     print(f"corr(p_lex, s_infra) = {corr:.3f}  (low = the two models are decorrelated, as intended)")
 
-    top = scored.sort_values("infra_score", ascending=False).head(8)
-    print("\ntop-8 by infra_score:")
+    top = scored.sort_values(score_col, ascending=False).head(8)
+    print(f"\ntop-8 by {score_col}:")
     for _, r in top.iterrows():
-        print(f"  infra={r['infra_score']:.3f}  p_lex={r['p_lex']:.3f}  s_infra={r['s_infra']:.3f}  {str(r['domain'])[:42]}")
+        lex = f"lex={r['lexical_score']:.3f}  " if "lexical_score" in scored.columns else ""
+        print(f"  {score_col.split('_')[0]}={r[score_col]:.3f}  {lex}"
+              f"p_lex={r['p_lex']:.3f}  s_infra={r['s_infra']:.3f}  {str(r['domain'])[:42]}")
 
 
 if __name__ == "__main__":

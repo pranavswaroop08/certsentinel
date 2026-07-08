@@ -48,7 +48,6 @@ import sys
 
 import numpy as np
 import pandas as pd
-import torch
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, average_precision_score, f1_score
 from sklearn.model_selection import train_test_split
@@ -57,35 +56,13 @@ _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.join(_ROOT, "models"))
 
+# transformer_scores lives in predict_live so measurement and deployment score
+# the lexical signal through the byte-identical code path.
 from ml.predict_live import predict as predict_ab  # noqa: E402  (p_lex + s_infra)
+from ml.predict_live import transformer_scores  # noqa: E402
 
 SCORES = ["lexical_score", "p_lex", "s_infra"]
 DEPLOY_BASE_RATE = 0.01   # ~1% phishing prevalence in production traffic
-
-
-# ---------------------------------------------------------------------------
-# Transformer scoring (lexical_score)
-# ---------------------------------------------------------------------------
-
-def transformer_scores(registrables: pd.Series, checkpoint: str) -> np.ndarray:
-    """sigmoid(logit) from the trained CharTransformer, on CPU (few thousand
-    rows — no GPU needed, and CPU sidesteps DirectML op-coverage gaps)."""
-    from tokenizer import tokenize, PAD_ID
-    from char_transformer_smoketest import CharTransformer
-
-    model = CharTransformer()
-    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    model.load_state_dict(ckpt["model_state"])
-    model.eval()
-
-    ids = torch.tensor([tokenize(str(d)) for d in registrables], dtype=torch.long)
-    mask = ids != PAD_ID
-    out = np.empty(len(ids), dtype=np.float64)
-    with torch.no_grad():
-        for i in range(0, len(ids), 512):
-            logits = model(ids[i:i + 512], mask[i:i + 512])
-            out[i:i + 512] = torch.sigmoid(logits.squeeze(-1)).numpy()
-    return out
 
 
 # ---------------------------------------------------------------------------
