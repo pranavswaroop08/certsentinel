@@ -82,6 +82,27 @@ def _drain() -> list[dict]:
     return rows
 
 
+def _collapse_to_registrable(scored: pd.DataFrame) -> pd.DataFrame:
+    """One row per registrable per batch.
+
+    A single certificate lists many SANs that share one registrable
+    (foo.com, www.foo.com, *.foo.com, login.foo.com), and they all arrive in
+    the same drain interval. Model A and the CharTransformer score the
+    REGISTRABLE, so those rows carry identical lexical signal and previously
+    emitted duplicate alerts (the www.foo.com + foo.com double-alert bug).
+
+    Keep the apex row (domain == registrable) when present, else the shortest
+    domain, as the canonical representative — and record how many raw SAN
+    domains collapsed into it so that information isn't lost."""
+    scored = scored.copy()
+    scored["_is_apex"] = (scored["domain"] == scored["registrable"]).astype(int)
+    scored["_dlen"] = scored["domain"].astype(str).str.len()
+    scored = scored.sort_values(["_is_apex", "_dlen"], ascending=[False, True])
+    scored["domains_in_batch"] = scored.groupby("registrable")["domain"].transform("size")
+    collapsed = scored.drop_duplicates(subset="registrable", keep="first")
+    return collapsed.drop(columns=["_is_apex", "_dlen"]).reset_index(drop=True)
+
+
 def main() -> None:
     global _running
     if hasattr(sys.stdout, "reconfigure"):
@@ -150,6 +171,9 @@ def main() -> None:
                 print(f"{RED}[SCORE_ERR]{RST} batch of {len(df)} failed: {e}")
                 continue
 
+            n_raw = len(scored)
+            scored = _collapse_to_registrable(scored)
+
             ts = datetime.now(timezone.utc).isoformat()
             n_batches += 1
             n_scored += len(scored)
@@ -167,6 +191,7 @@ def main() -> None:
                     "final_score": r["final_score"],
                     "model_b_method": r["model_b_method"],
                     "model_b_reasons": r["model_b_reasons"],
+                    "domains_in_batch": int(r["domains_in_batch"]),
                     "alert": alert,
                 }
                 if args.explain and "model_a_reasons" in scored.columns:
@@ -184,14 +209,14 @@ def main() -> None:
 
             top = scored["final_score"].max()
             print(f"{GREY}[{datetime.now(timezone.utc):%H:%M:%S}] batch {n_batches}: "
-                  f"{len(scored)} domains scored, max final={top:.3f}, "
+                  f"{len(scored)} registrables scored ({n_raw} raw SANs), max final={top:.3f}, "
                   f"alerts so far {n_alerts}, dropped {_subscriber.dropped}{RST}")
 
             if args.max_batches and n_batches >= args.max_batches:
                 break
 
     elapsed = max(time.time() - t_start, 1)
-    print(f"\n{BOLD}stopped{RST} — {n_scored:,} domains scored in {n_batches} batches "
+    print(f"\n{BOLD}stopped{RST} — {n_scored:,} registrables scored in {n_batches} batches "
           f"({elapsed:.0f}s), {n_alerts} alerts, {_subscriber.dropped} dropped")
     print(f"scores appended to {args.out}")
 
