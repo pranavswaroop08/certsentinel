@@ -377,6 +377,23 @@ def diagnostics(gated: pd.DataFrame, features: pd.DataFrame) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Accumulation (multi-day pool via --append)
+# ---------------------------------------------------------------------------
+
+def load_collected(output_path: str) -> tuple[pd.DataFrame | None, set[str]]:
+    """Existing multimodal rows + the set of registrables already in the pool.
+    In --append mode these are dropped from the day's candidates so we never
+    re-gate/re-extract a domain (and never double-count it)."""
+    if os.path.exists(output_path):
+        try:
+            existing = pd.read_csv(output_path)
+            return existing, set(existing["registrable"].astype(str))
+        except Exception as e:
+            print(f"  (could not read existing pool {output_path}: {e})")
+    return None, set()
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -398,6 +415,11 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--output", default=os.path.join(OUT_DIR, "fusion_eval_multimodal.csv"))
     ap.add_argument("--gate-log", default=os.path.join(RAW_DIR, "fusion_gate_log.csv"))
+    ap.add_argument("--append", action="store_true",
+                    help="Multi-day accumulation: drop already-collected registrables, "
+                         "gate+extract only new ones, append survivors to --output. "
+                         "Run daily (e.g. via scheduler) to grow the phishing side while "
+                         "each day's domains are still alive.")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -431,9 +453,25 @@ def main() -> None:
     cand, dedup_stats = dedup_against_training(cand)
     manifest["train_dedup"] = dedup_stats
 
+    # --append: drop domains already in the pool so we only gate/extract new ones.
+    existing_df = None
+    if args.append:
+        existing_df, collected_regs = load_collected(args.output)
+        if collected_regs:
+            before = len(cand)
+            cand = cand[~cand["registrable"].isin(collected_regs)].reset_index(drop=True)
+            print(f"  append-dedup: dropped {before - len(cand):,} already in pool "
+                  f"({len(cand):,} new candidates; pool has {len(collected_regs):,})")
+            manifest["append_dedup"] = {"pool_size": len(collected_regs),
+                                        "dropped_already_collected": before - len(cand)}
+
     if args.limit > 0:
         cand = cand.groupby("label").head(args.limit).reset_index(drop=True)
         print(f"  --limit {args.limit}: {len(cand):,} candidates kept")
+
+    if len(cand) == 0:
+        print("No new candidates to process — pool unchanged.")
+        return
 
     enricher = EnrichmentProvider()
     gated, certs = run_gate(cand, enricher, args.timeout, args.gate_workers)
@@ -449,19 +487,51 @@ def main() -> None:
     features = extract_features(survivors, certs, enricher,
                                 args.enrich_workers, args.enrich_jitter)
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    features.to_csv(args.output, index=False)
-    print(f"\nWrote {len(features):,} rows -> {args.output}")
+    # Stamp when each survivor entered the pool — provenance + lets a later
+    # freshness analysis know which collection day a row came from.
+    run_date = datetime.now(timezone.utc).date().isoformat()
+    features["first_collected"] = run_date
 
-    manifest["diagnostics"] = diagnostics(gated, features)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    n_new_phish = int((features["label"] == 1).sum())
+    n_new_benign = int((features["label"] == 0).sum())
+
+    if args.append and existing_df is not None and len(existing_df):
+        if "first_collected" not in existing_df.columns:
+            existing_df["first_collected"] = "pre-accumulation"
+        pool = pd.concat([existing_df, features], ignore_index=True)
+        pool = pool.drop_duplicates(subset="registrable", keep="first").reset_index(drop=True)
+        print(f"\nAppend: +{n_new_phish} phish / +{n_new_benign} benign survivors -> "
+              f"pool now {len(pool):,} rows "
+              f"({int((pool['label'] == 1).sum())} phish / {int((pool['label'] == 0).sum())} benign)")
+    else:
+        pool = features
+        print(f"\nWrote {len(pool):,} rows -> {args.output}")
+    pool.to_csv(args.output, index=False)
+
+    manifest["diagnostics"] = diagnostics(gated, features)  # this run's batch
     manifest["output"] = {
         "path": os.path.relpath(args.output, PROJECT_ROOT),
-        "rows": len(features),
-        "phishing": int((features["label"] == 1).sum()),
-        "benign": int((features["label"] == 0).sum()),
+        "rows": len(pool),
+        "phishing": int((pool["label"] == 1).sum()),
+        "benign": int((pool["label"] == 0).sum()),
         "sha256": hashlib.sha256(open(args.output, "rb").read()).hexdigest(),
     }
+    manifest["this_run"] = {"new_phishing": n_new_phish, "new_benign": n_new_benign,
+                            "run_date": run_date}
+
     manifest_path = os.path.join(OUT_DIR, "fusion_eval_manifest.json")
+    # In append mode, keep an audit trail of every collection day.
+    if args.append and os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as f:
+                runs = json.load(f).get("runs", [])
+        except Exception:
+            runs = []
+        manifest["runs"] = runs + [{"run_date": run_date,
+                                    "new_phishing": n_new_phish,
+                                    "new_benign": n_new_benign,
+                                    "diagnostics": manifest["diagnostics"]}]
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, default=str)
     print(f"Manifest -> {manifest_path}")
