@@ -50,7 +50,9 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score, average_precision_score, f1_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, _ROOT)
@@ -60,9 +62,19 @@ sys.path.insert(0, os.path.join(_ROOT, "models"))
 # the lexical signal through the byte-identical code path.
 from ml.predict_live import predict as predict_ab  # noqa: E402  (p_lex + s_infra)
 from ml.predict_live import transformer_scores  # noqa: E402
+from ml.feature_contract import MODEL_B_FEATURES, MODEL_B_LOG_FEATURES  # noqa: E402
 
 SCORES = ["lexical_score", "p_lex", "s_infra"]
 DEPLOY_BASE_RATE = 0.01   # ~1% phishing prevalence in production traffic
+
+# Supervised infra head (hybrid fusion). Per-domain features only: the two
+# run-scale features (graph_component_size, asn_domain_count) are dropped
+# because probe_supervised_infra.py showed their in-set lift (+0.07) rides on
+# collection-size-dependent signal that won't transfer. The surviving 7-feature
+# head still beats unsupervised s_infra (0.70 vs 0.60 held-out), with logreg and
+# RF tied there, so the simpler linear head is used.
+INFRA_RUN_SCALE = ["graph_component_size", "asn_domain_count"]
+INFRA_SUP_FEATURES = [f for f in MODEL_B_FEATURES if f not in INFRA_RUN_SCALE]
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +106,33 @@ def best_f1_threshold(y_true, scores) -> float:
         if f1 > best_f1:
             best_f1, best_t = f1, float(t)
     return best_t
+
+
+def infra_transform(X: pd.DataFrame) -> pd.DataFrame:
+    """log1p the heavy-tailed graph counts — identical to Model B's transform,
+    so the supervised head sees the same feature scale the anomaly model does."""
+    out = X.copy()
+    for c in MODEL_B_LOG_FEATURES:
+        if c in out.columns:
+            out[c] = np.log1p(out[c].clip(lower=0))
+    return out
+
+
+def supervised_infra_scores(Xc, Xh, yc, seed, folds=5):
+    """Supervised infra head with leakage-safe stacking.
+
+    Returns (cal_oof, ho_pred):
+      * cal_oof  — OUT-OF-FOLD predictions on the calibration rows. Using
+        in-sample calibration scores would let the fusion meta-learner see an
+        infra signal inflated by the head having trained on those same rows,
+        and over-weight it. Out-of-fold scores are honest (out-of-sample).
+      * ho_pred  — a head trained on ALL of calibration, scoring held-out.
+    Held-out labels never touch either fit."""
+    skf = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
+    make = lambda: make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+    cal_oof = cross_val_predict(make(), Xc, yc, cv=skf, method="predict_proba")[:, 1]
+    ho_pred = make().fit(Xc, yc).predict_proba(Xh)[:, 1]
+    return cal_oof, ho_pred
 
 
 def eval_block(y, scores, threshold, base_rate=DEPLOY_BASE_RATE) -> dict:
@@ -186,6 +225,45 @@ def main() -> None:
         "held_out": eval_block(ho["label"].to_numpy(), ho_cvx, thr_cvx),
     }
 
+    # ---- hybrid fusion: add a SUPERVISED infra head (4th signal) ----------
+    # The production system keeps s_infra unsupervised (live traffic has no
+    # labels). But probe_supervised_infra.py showed the same infra features
+    # carry ~0.10 more AUC when a label is available. Here we measure what a
+    # supervised infra head would add to the fusion, trained out-of-fold on the
+    # calibration split so the meta-learner isn't fed an in-sample-inflated
+    # score. CAVEAT: unlike the transformer and Model A (trained on the frozen
+    # v2 corpus, i.e. out-of-distribution here), this head is trained on THIS
+    # set's distribution — so this number is achievable-headroom IF target-
+    # distribution infra labels exist (e.g. accumulated analyst feedback), not
+    # a deployment-faithful headline. The 3-signal number above is that.
+    Xinf = infra_transform(df[INFRA_SUP_FEATURES].apply(pd.to_numeric, errors="coerce"))
+    med = Xinf.iloc[cal_i].median()                       # impute on calib only
+    Xc_inf = Xinf.iloc[cal_i].fillna(med)
+    Xh_inf = Xinf.iloc[ho_i].fillna(med)
+    cal_oof_inf, ho_inf = supervised_infra_scores(
+        Xc_inf, Xh_inf, cal["label"].to_numpy(), args.seed)
+
+    SCORES4 = SCORES + ["s_infra_sup"]
+    cal4 = cal.assign(s_infra_sup=cal_oof_inf)             # position-aligned
+    ho4 = ho.assign(s_infra_sup=ho_inf)
+    lr4 = LogisticRegression(max_iter=1000).fit(cal4[SCORES4], cal4["label"])
+    ho4_fused = lr4.predict_proba(ho4[SCORES4])[:, 1]
+    thr4 = best_f1_threshold(cal["label"].to_numpy(),
+                             lr4.predict_proba(cal4[SCORES4])[:, 1])
+    results["fusion_with_supervised_infra"] = {
+        "note": ("HEADROOM, not deployment-faithful: supervised infra head is "
+                 "in-distribution by construction; requires target-distribution "
+                 "infra labels. Production headline is fusion_logistic (3-signal, "
+                 "unsupervised s_infra)."),
+        "infra_features": INFRA_SUP_FEATURES,
+        "infra_head": "logreg_l2 (per-domain features, out-of-fold on calibration)",
+        "weights": dict(zip(SCORES4, [round(float(w), 4) for w in lr4.coef_[0]])),
+        "intercept": round(float(lr4.intercept_[0]), 4),
+        "threshold": round(float(thr4), 4),
+        "infra_head_standalone_heldout_auc": round(float(roc_auc_score(ho["label"], ho_inf)), 4),
+        "held_out": eval_block(ho["label"].to_numpy(), ho4_fused, thr4),
+    }
+
     # ---- ablations: singles, pairs, all (held-out ROC/PR-AUC) -------------
     from itertools import combinations
     ablations = {}
@@ -208,6 +286,8 @@ def main() -> None:
     if (ho["label"].to_numpy()[op_mask_ho] == 1).sum() >= 10:
         results["openphish_only_held_out"] = eval_block(
             ho["label"].to_numpy()[op_mask_ho], ho_fused[op_mask_ho], thr)
+        results["fusion_with_supervised_infra"]["openphish_only_held_out"] = eval_block(
+            ho["label"].to_numpy()[op_mask_ho], ho4_fused[op_mask_ho], thr4)
     results["source_counts"] = {k: int(v) for k, v in
                                 df.groupby("source")["label"].count().items()}
 
@@ -223,6 +303,14 @@ def main() -> None:
     print(f"  Precision @ {DEPLOY_BASE_RATE:.0%} base rate : {lo['precision_at_base_rate']:.4f}")
     print(f"  Convex weights {results['fusion_convex']['weights']} -> "
           f"held-out ROC-AUC {results['fusion_convex']['held_out']['roc_auc']:.4f}")
+    si = results["fusion_with_supervised_infra"]
+    sih = si["held_out"]
+    print("\n=== + supervised infra head (4-signal, HEADROOM — needs infra labels) ===")
+    print(f"  ROC-AUC : {sih['roc_auc']:.4f}   (3-signal {lo['roc_auc']:.4f}, "
+          f"Δ {sih['roc_auc'] - lo['roc_auc']:+.4f})")
+    print(f"  PR-AUC  : {sih['pr_auc']:.4f}   F1 {sih['f1']:.4f}  (thr {si['threshold']})")
+    print(f"  infra head alone (held-out) ROC {si['infra_head_standalone_heldout_auc']:.4f}; "
+          f"fused weights {si['weights']}")
     print("\n--- Ablations (held-out ROC-AUC / PR-AUC) ---")
     for name, m in ablations.items():
         print(f"  {name:38s} {m['roc_auc']:.4f} / {m['pr_auc']:.4f}")
