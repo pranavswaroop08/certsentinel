@@ -108,6 +108,68 @@ def best_f1_threshold(y_true, scores) -> float:
     return best_t
 
 
+def bootstrap_ci(y, scores, metric, n_boot=2000, seed=42, alpha=0.05):
+    """Stratified bootstrap 95% CI for a ranking metric (ROC-AUC / PR-AUC).
+
+    Positives and negatives are resampled with replacement WITHIN their class,
+    holding n_pos and n_neg fixed. This isolates the metric's sampling
+    variability given the class sizes we actually collected — the honest
+    question for a single-snapshot set with few positives — rather than also
+    letting the positive count wobble. Returns (lo, hi, width)."""
+    y = np.asarray(y)
+    scores = np.asarray(scores)
+    pos = np.where(y == 1)[0]
+    neg = np.where(y == 0)[0]
+    if len(pos) < 2 or len(neg) < 2:
+        return (float("nan"), float("nan"), float("nan"))
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n_boot):
+        bi = np.concatenate([rng.choice(pos, len(pos), replace=True),
+                             rng.choice(neg, len(neg), replace=True)])
+        try:
+            vals.append(metric(y[bi], scores[bi]))
+        except ValueError:
+            continue
+    lo, hi = np.percentile(vals, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return (round(float(lo), 4), round(float(hi), 4), round(float(hi - lo), 4))
+
+
+def with_cis(block: dict, y, scores, n_boot: int, seed: int) -> dict:
+    """Attach bootstrap ROC-AUC / PR-AUC 95% CIs to an eval_block in place."""
+    block["roc_auc_ci95"] = bootstrap_ci(y, scores, roc_auc_score, n_boot, seed)
+    block["pr_auc_ci95"] = bootstrap_ci(y, scores, average_precision_score, n_boot, seed)
+    return block
+
+
+def paired_delta_ci(y, scores_b, scores_a, metric, n_boot=2000, seed=42, alpha=0.05):
+    """95% CI for metric(scores_b) - metric(scores_a) under a PAIRED stratified
+    bootstrap: both score vectors are evaluated on the SAME resampled rows each
+    iteration, so the shared-sample correlation cancels and the CI on the
+    difference is tighter than comparing two marginal CIs. If the interval
+    excludes 0, B beats A significantly. Returns (delta_point, lo, hi, p_gt0)."""
+    y = np.asarray(y)
+    a, b = np.asarray(scores_a), np.asarray(scores_b)
+    pos = np.where(y == 1)[0]
+    neg = np.where(y == 0)[0]
+    if len(pos) < 2 or len(neg) < 2:
+        return (float("nan"),) * 4
+    point = float(metric(y, b) - metric(y, a))
+    rng = np.random.default_rng(seed)
+    deltas = []
+    for _ in range(n_boot):
+        bi = np.concatenate([rng.choice(pos, len(pos), replace=True),
+                             rng.choice(neg, len(neg), replace=True)])
+        try:
+            deltas.append(metric(y[bi], b[bi]) - metric(y[bi], a[bi]))
+        except ValueError:
+            continue
+    deltas = np.asarray(deltas)
+    lo, hi = np.percentile(deltas, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    p_gt0 = float((deltas > 0).mean())          # bootstrap prob. B > A
+    return (round(point, 4), round(float(lo), 4), round(float(hi), 4), round(p_gt0, 4))
+
+
 def infra_transform(X: pd.DataFrame) -> pd.DataFrame:
     """log1p the heavy-tailed graph counts — identical to Model B's transform,
     so the supervised head sees the same feature scale the anomaly model does."""
@@ -158,6 +220,8 @@ def main() -> None:
     ap.add_argument("--checkpoint", default=os.path.join(_ROOT, "models", "best_char_transformer_v2_tld.pt"))
     ap.add_argument("--calib-frac", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--n-boot", type=int, default=2000,
+                    help="bootstrap resamples for held-out AUC 95% CIs (0 to skip)")
     ap.add_argument("--out", default=os.path.join(_ROOT, "data", "processed", "fusion_measurement.json"))
     args = ap.parse_args()
 
@@ -197,11 +261,13 @@ def main() -> None:
     ho_fused = lr.predict_proba(ho[SCORES])[:, 1]
     thr = best_f1_threshold(cal["label"].to_numpy(), cal_fused)
 
+    y_ho = ho["label"].to_numpy()
     results["fusion_logistic"] = {
         "weights": dict(zip(SCORES, [round(float(w), 4) for w in lr.coef_[0]])),
         "intercept": round(float(lr.intercept_[0]), 4),
         "threshold": round(thr, 4),
-        "held_out": eval_block(ho["label"].to_numpy(), ho_fused, thr),
+        "held_out": with_cis(eval_block(y_ho, ho_fused, thr),
+                             y_ho, ho_fused, args.n_boot, args.seed),
     }
 
     # Convex-weight grid (w>=0, sum 1) maximizing calibration ROC-AUC.
@@ -261,7 +327,11 @@ def main() -> None:
         "intercept": round(float(lr4.intercept_[0]), 4),
         "threshold": round(float(thr4), 4),
         "infra_head_standalone_heldout_auc": round(float(roc_auc_score(ho["label"], ho_inf)), 4),
-        "held_out": eval_block(ho["label"].to_numpy(), ho4_fused, thr4),
+        "held_out": with_cis(eval_block(y_ho, ho4_fused, thr4),
+                             y_ho, ho4_fused, args.n_boot, args.seed),
+        # Paired test of the improvement over the 3-signal fusion (same rows).
+        "roc_auc_delta_vs_3signal_ci95": paired_delta_ci(
+            y_ho, ho4_fused, ho_fused, roc_auc_score, args.n_boot, args.seed),
     }
 
     # ---- ablations: singles, pairs, all (held-out ROC/PR-AUC) -------------
@@ -283,11 +353,17 @@ def main() -> None:
 
     # ---- OpenPhish-only positives (URLhaus-composition caveat) ------------
     op_mask_ho = (ho["source"].to_numpy() == "openphish") | (ho["label"].to_numpy() == 0)
-    if (ho["label"].to_numpy()[op_mask_ho] == 1).sum() >= 10:
-        results["openphish_only_held_out"] = eval_block(
-            ho["label"].to_numpy()[op_mask_ho], ho_fused[op_mask_ho], thr)
-        results["fusion_with_supervised_infra"]["openphish_only_held_out"] = eval_block(
-            ho["label"].to_numpy()[op_mask_ho], ho4_fused[op_mask_ho], thr4)
+    y_op = y_ho[op_mask_ho]
+    if (y_op == 1).sum() >= 10:
+        results["openphish_only_held_out"] = with_cis(
+            eval_block(y_op, ho_fused[op_mask_ho], thr),
+            y_op, ho_fused[op_mask_ho], args.n_boot, args.seed)
+        results["fusion_with_supervised_infra"]["openphish_only_held_out"] = with_cis(
+            eval_block(y_op, ho4_fused[op_mask_ho], thr4),
+            y_op, ho4_fused[op_mask_ho], args.n_boot, args.seed)
+        results["fusion_with_supervised_infra"]["openphish_roc_auc_delta_vs_3signal_ci95"] = \
+            paired_delta_ci(y_op, ho4_fused[op_mask_ho], ho_fused[op_mask_ho],
+                            roc_auc_score, args.n_boot, args.seed)
     results["source_counts"] = {k: int(v) for k, v in
                                 df.groupby("source")["label"].count().items()}
 
@@ -295,10 +371,14 @@ def main() -> None:
         json.dump(results, f, indent=2)
 
     # ---- console summary --------------------------------------------------
+    def _ci(b, k):  # "[lo, hi]" for a *_ci95 field
+        v = b.get(k)
+        return f"[{v[0]:.3f}, {v[1]:.3f}]" if v and not np.isnan(v[0]) else "[n/a]"
+
     lo = results["fusion_logistic"]["held_out"]
-    print("\n=== Fusion (logistic meta-learner), held-out ===")
-    print(f"  ROC-AUC : {lo['roc_auc']:.4f}")
-    print(f"  PR-AUC  : {lo['pr_auc']:.4f}")
+    print(f"\n=== Fusion (logistic meta-learner), held-out  (95% CI, {args.n_boot} boot) ===")
+    print(f"  ROC-AUC : {lo['roc_auc']:.4f}  95% CI {_ci(lo, 'roc_auc_ci95')}")
+    print(f"  PR-AUC  : {lo['pr_auc']:.4f}  95% CI {_ci(lo, 'pr_auc_ci95')}")
     print(f"  F1      : {lo['f1']:.4f}  (thr {results['fusion_logistic']['threshold']})")
     print(f"  Precision @ {DEPLOY_BASE_RATE:.0%} base rate : {lo['precision_at_base_rate']:.4f}")
     print(f"  Convex weights {results['fusion_convex']['weights']} -> "
@@ -306,19 +386,32 @@ def main() -> None:
     si = results["fusion_with_supervised_infra"]
     sih = si["held_out"]
     print("\n=== + supervised infra head (4-signal, HEADROOM — needs infra labels) ===")
-    print(f"  ROC-AUC : {sih['roc_auc']:.4f}   (3-signal {lo['roc_auc']:.4f}, "
+    print(f"  ROC-AUC : {sih['roc_auc']:.4f}  95% CI {_ci(sih, 'roc_auc_ci95')}   "
+          f"(3-signal {lo['roc_auc']:.4f} CI {_ci(lo, 'roc_auc_ci95')}, "
           f"Δ {sih['roc_auc'] - lo['roc_auc']:+.4f})")
-    print(f"  PR-AUC  : {sih['pr_auc']:.4f}   F1 {sih['f1']:.4f}  (thr {si['threshold']})")
+    print(f"  PR-AUC  : {sih['pr_auc']:.4f}  95% CI {_ci(sih, 'pr_auc_ci95')}   "
+          f"F1 {sih['f1']:.4f}  (thr {si['threshold']})")
     print(f"  infra head alone (held-out) ROC {si['infra_head_standalone_heldout_auc']:.4f}; "
           f"fused weights {si['weights']}")
+    d = si["roc_auc_delta_vs_3signal_ci95"]
+    sig = "SIGNIFICANT" if d[1] > 0 else "not significant"
+    print(f"  paired ΔROC vs 3-signal: {d[0]:+.4f}  95% CI [{d[1]:+.3f}, {d[2]:+.3f}]  "
+          f"P(Δ>0)={d[3]:.3f}  -> {sig}")
     print("\n--- Ablations (held-out ROC-AUC / PR-AUC) ---")
     for name, m in ablations.items():
         print(f"  {name:38s} {m['roc_auc']:.4f} / {m['pr_auc']:.4f}")
     if "openphish_only_held_out" in results:
         op = results["openphish_only_held_out"]
+        op4 = si["openphish_only_held_out"]
         print(f"\n--- OpenPhish-only positives (n_pos={op['n_pos']}) ---")
-        print(f"  ROC-AUC {op['roc_auc']:.4f}  PR-AUC {op['pr_auc']:.4f}  "
-              f"F1 {op['f1']:.4f}  Prec@{DEPLOY_BASE_RATE:.0%} {op['precision_at_base_rate']:.4f}")
+        print(f"  3-signal ROC {op['roc_auc']:.4f} CI {_ci(op, 'roc_auc_ci95')}  "
+              f"PR {op['pr_auc']:.4f} CI {_ci(op, 'pr_auc_ci95')}")
+        print(f"  4-signal ROC {op4['roc_auc']:.4f} CI {_ci(op4, 'roc_auc_ci95')}  "
+              f"PR {op4['pr_auc']:.4f} CI {_ci(op4, 'pr_auc_ci95')}")
+        od = si["openphish_roc_auc_delta_vs_3signal_ci95"]
+        osig = "SIGNIFICANT" if od[1] > 0 else "not significant (small n_pos)"
+        print(f"  paired ΔROC (4 vs 3): {od[0]:+.4f}  95% CI [{od[1]:+.3f}, {od[2]:+.3f}]  "
+              f"P(Δ>0)={od[3]:.3f}  -> {osig}")
     print(f"\nWrote {args.out}")
 
 
