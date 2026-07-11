@@ -42,13 +42,26 @@ import math
 import os
 import sys
 import time
+from urllib.parse import urlparse
 
 import pandas as pd
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, _ROOT)
 ALERTS_IN = os.path.join(_ROOT, "output", "live_scores.jsonl")
 VT_CACHE = os.path.join(_ROOT, "output", "alert_vt_cache.jsonl")
 LABELS_CSV = os.path.join(_ROOT, "output", "alert_labels.csv")
+
+# Independent (non-VT) phishing oracles for cross-check. All host/URL lists,
+# no API key. URLhaus recent (~30d) and online match our alert timeframe;
+# Phishing.Database aggregates many feeds including PhishTank/OpenPhish history.
+CROSSCHECK_FEEDS = {
+    "urlhaus_recent": "https://urlhaus.abuse.ch/downloads/csv_recent/",
+    "urlhaus_online": "https://urlhaus.abuse.ch/downloads/text_online/",
+    "openphish": "https://openphish.com/feed.txt",
+    "phishdb_domains": "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt",
+    "phishdb_links": "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-links-ACTIVE.txt",
+}
 
 VT_URL = "https://www.virustotal.com/api/v3/domains/{d}"
 CSV_COLS = ["registrable", "final_score", "lexical_score", "p_lex", "s_infra",
@@ -215,6 +228,84 @@ def build_csv(alerts: dict, cache: dict) -> None:
           "(review the 'review' rows manually), then run --score.")
 
 
+def _registrable(line: str, extract) -> str | None:
+    """Reduce a feed line (bare host or full URL) to a PSL-aware registrable,
+    the same key the alert pipeline uses, so both sides collapse identically
+    (e.g. mafiajudi77.pages.dev stays whole; a/path on foo.com -> foo.com)."""
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    host = line
+    if "://" in line or line.startswith("/"):
+        host = urlparse(line if "://" in line else "http://" + line).hostname or ""
+    elif "/" in line:                       # host/path with no scheme
+        host = line.split("/", 1)[0]
+    host = host.strip().strip(".").lower()
+    if not host or "." not in host:
+        return None
+    ext = extract(host)
+    reg = ext.registered_domain or (f"{ext.domain}.{ext.suffix}" if ext.suffix else "")
+    return reg or None
+
+
+def do_crosscheck(args) -> None:
+    """Match alerted registrables against independent phishing feeds. A match is
+    corroboration from a source other than VirusTotal — valuable precisely
+    because VT lags on ephemeral CT-stream phishing."""
+    import requests
+    from ml.build_model_a_corpus_v2 import _EXTRACT
+
+    alerts = unique_alerts(ALERTS_IN)
+    alert_regs = set(alerts)
+
+    hits: dict[str, list[str]] = {d: [] for d in alert_regs}
+    session = requests.Session()
+    for name, url in CROSSCHECK_FEEDS.items():
+        try:
+            resp = session.get(url, timeout=90,
+                               headers={"User-Agent": "certsentinel-research/1.0"})
+            resp.raise_for_status()
+        except Exception as e:
+            print(f"  [{name}] FETCH FAILED ({type(e).__name__}) — skipped")
+            continue
+        feed_regs = set()
+        for line in resp.text.splitlines():
+            # URLhaus CSV rows are quoted, comma-separated; the URL is col 2.
+            if name == "urlhaus_recent" and line and not line.startswith("#"):
+                parts = [p.strip('"') for p in line.split('","')]
+                cand = parts[2] if len(parts) > 2 else line
+            else:
+                cand = line
+            reg = _registrable(cand, _EXTRACT)
+            if reg:
+                feed_regs.add(reg)
+        n_new = 0
+        for d in alert_regs:
+            if d in feed_regs:
+                hits[d].append(name)
+                n_new += 1
+        print(f"  [{name}] {len(feed_regs):,} feed registrables; {n_new} alert match(es)")
+
+    confirmed = {d: fs for d, fs in hits.items() if fs}
+    print(f"\nFeed-confirmed phishing: {len(confirmed)} / {len(alert_regs)} alerts")
+    for d, fs in sorted(confirmed.items()):
+        print(f"  {d[:60]:<62} <- {', '.join(fs)}")
+
+    # Fold results into the CSV: add feed_confirmed column; promote hits to
+    # label=phishing (independent corroboration overrides 'review').
+    cache = load_cache()
+    build_csv(alerts, cache)                 # ensure CSV exists / fresh
+    df = pd.read_csv(LABELS_CSV)
+    df["feed_confirmed"] = df["registrable"].map(lambda d: ";".join(hits.get(d, [])))
+    promote = df["feed_confirmed"].astype(bool) & df["registrable"].isin(confirmed)
+    lab = df["label"].astype(str).str.strip().str.lower()
+    mask = df["registrable"].isin(confirmed) & ~lab.isin(["phishing", "benign"])
+    df.loc[mask, "label"] = "phishing"
+    df.to_csv(LABELS_CSV, index=False)
+    print(f"\nUpdated {LABELS_CSV}: {int(mask.sum())} rows set to phishing via feed "
+          f"confirmation (manual review still needed for the rest).")
+
+
 def wilson_ci(k: int, n: int, z: float = 1.96):
     """Wilson score 95% CI for a binomial proportion (robust at small n)."""
     if n == 0:
@@ -275,6 +366,8 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="Label live-stream alerts against VirusTotal.")
     ap.add_argument("--fetch", action="store_true", help="query VT for each alert, build CSV")
+    ap.add_argument("--crosscheck", action="store_true",
+                    help="match alerts against independent phishing feeds (2nd oracle)")
     ap.add_argument("--score", action="store_true", help="compute precision from adjudicated CSV")
     ap.add_argument("--delay", type=float, default=16.0,
                     help="seconds between VT calls (free tier = 4/min -> 16s)")
@@ -282,10 +375,12 @@ def main() -> None:
 
     if args.fetch:
         do_fetch(args)
+    elif args.crosscheck:
+        do_crosscheck(args)
     elif args.score:
         do_score(args)
     else:
-        ap.error("pass --fetch or --score")
+        ap.error("pass --fetch, --crosscheck, or --score")
 
 
 if __name__ == "__main__":
