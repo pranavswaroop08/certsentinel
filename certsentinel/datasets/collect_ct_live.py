@@ -228,12 +228,23 @@ def looks_valid(domain: str) -> bool:
 
 # ── CT LOG API ────────────────────────────────────────────────────────────
 
-def get_tree_size(log_url: str) -> int:
+_last_tree_size_error: dict[str, float] = {}   # log_url -> last time we printed its error
+
+
+def get_tree_size(log_url: str, log_label: str | None = None) -> int:
     try:
         r = SESSION.get(f"{log_url}ct/v1/get-sth", timeout=10)
         r.raise_for_status()
         return r.json()["tree_size"]
-    except Exception:
+    except Exception as exc:
+        # Silent 0-returns used to make stalls undiagnosable (looked identical to
+        # "no new certs"). Surface the real cause, rate-limited to once/30s/log so
+        # a sustained outage doesn't spam the console.
+        now = time.time()
+        if log_label and now - _last_tree_size_error.get(log_url, 0) > 30:
+            _last_tree_size_error[log_url] = now
+            with print_lock:
+                print(f"  {RED}[GET-STH FAIL]{RST} {log_label}: {exc}")
         return 0
 
 
@@ -626,7 +637,8 @@ def poll_log(log: dict):
     log_name   = log["log"]
     log_source = log["name"]
 
-    tree_size = get_tree_size(log_url)
+    label = f"{log_source}/{log_name}"
+    tree_size = get_tree_size(log_url, label)
     if tree_size == 0:
         with print_lock:
             print(f"  {RED}[SKIP]{RST} {log_source} / {log_name} — unreachable")
@@ -641,7 +653,7 @@ def poll_log(log: dict):
 
     while running:
         try:
-            new_size = get_tree_size(log_url)
+            new_size = get_tree_size(log_url, label)
             if new_size <= current:
                 time.sleep(POLL)
                 continue
