@@ -170,6 +170,26 @@ def paired_delta_ci(y, scores_b, scores_a, metric, n_boot=2000, seed=42, alpha=0
     return (round(point, 4), round(float(lo), 4), round(float(hi), 4), round(p_gt0, 4))
 
 
+def tld_stratified_auc(y, scores, tld, min_per_class: int = 5) -> dict:
+    """Macro within-TLD ROC-AUC: compute AUC separately WITHIN each TLD (where
+    the TLD is constant, so it cannot contribute signal) and average weighted by
+    TLD size. If this stays near the pooled AUC, the fused number is not a TLD
+    proxy — the honest rebuttal to the residual I(label;TLD) on the eval set."""
+    df = pd.DataFrame({"y": np.asarray(y), "s": np.asarray(scores), "tld": np.asarray(tld)})
+    aucs, weights, kept = [], [], 0
+    for _, g in df.groupby("tld"):
+        if (g.y == 1).sum() >= min_per_class and (g.y == 0).sum() >= min_per_class:
+            aucs.append(roc_auc_score(g.y, g.s))
+            weights.append(len(g))
+            kept += len(g)
+    if not aucs:
+        return {"macro_auc": float("nan"), "n_tlds": 0, "n_rows_covered": 0}
+    w = np.array(weights, float)
+    return {"macro_auc": round(float(np.average(aucs, weights=w)), 4),
+            "n_tlds": len(aucs), "n_rows_covered": int(kept),
+            "unweighted_mean": round(float(np.mean(aucs)), 4)}
+
+
 def infra_transform(X: pd.DataFrame) -> pd.DataFrame:
     """log1p the heavy-tailed graph counts — identical to Model B's transform,
     so the supervised head sees the same feature scale the anomaly model does."""
@@ -334,6 +354,20 @@ def main() -> None:
             y_ho, ho4_fused, ho_fused, roc_auc_score, args.n_boot, args.seed),
     }
 
+    # ---- TLD-confound ablation: is the fused number a TLD proxy? -----------
+    # The eval set carries residual I(label;TLD) (~0.2 bits on daily batches).
+    # Within-TLD macro AUC measures separation with TLD held constant, so any
+    # value near the pooled AUC rules out "the fusion is reading the TLD".
+    from ml.build_model_a_corpus_v2 import _EXTRACT
+    tld_all = ab["registrable"].map(lambda d: _EXTRACT(str(d)).suffix).to_numpy()
+    tld_ho = tld_all[ho_i]
+    results["tld_confound_ablation"] = {
+        "pooled_heldout_auc": results["fusion_logistic"]["held_out"]["roc_auc"],
+        "within_tld_macro_auc": tld_stratified_auc(y_ho, ho_fused, tld_ho),
+        "note": ("within-TLD macro AUC holds TLD constant by construction; "
+                 "closeness to pooled AUC shows the fused score is not a TLD proxy"),
+    }
+
     # ---- ablations: singles, pairs, all (held-out ROC/PR-AUC) -------------
     from itertools import combinations
     ablations = {}
@@ -397,6 +431,14 @@ def main() -> None:
     sig = "SIGNIFICANT" if d[1] > 0 else "not significant"
     print(f"  paired ΔROC vs 3-signal: {d[0]:+.4f}  95% CI [{d[1]:+.3f}, {d[2]:+.3f}]  "
           f"P(Δ>0)={d[3]:.3f}  -> {sig}")
+    ta = results["tld_confound_ablation"]
+    wt = ta["within_tld_macro_auc"]
+    print(f"\n=== TLD-confound ablation ===")
+    print(f"  pooled held-out AUC {ta['pooled_heldout_auc']:.4f}  vs  within-TLD macro AUC "
+          f"{wt['macro_auc']:.4f}  ({wt['n_tlds']} TLDs, {wt['n_rows_covered']} rows)")
+    print("  -> fused number is not a TLD proxy" if not np.isnan(wt['macro_auc'])
+          and abs(wt['macro_auc'] - ta['pooled_heldout_auc']) < 0.05
+          else "  -> WARNING: within-TLD AUC diverges from pooled; TLD may be inflating the number")
     print("\n--- Ablations (held-out ROC-AUC / PR-AUC) ---")
     for name, m in ablations.items():
         print(f"  {name:38s} {m['roc_auc']:.4f} / {m['pr_auc']:.4f}")
