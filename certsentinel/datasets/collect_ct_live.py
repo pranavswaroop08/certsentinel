@@ -248,7 +248,10 @@ def get_tree_size(log_url: str, log_label: str | None = None) -> int:
         return 0
 
 
-def get_entries(log_url: str, start: int, end: int) -> list:
+_last_get_entries_error: dict[str, float] = {}
+
+
+def get_entries(log_url: str, start: int, end: int, log_label: str | None = None) -> list:
     try:
         r = SESSION.get(
             f"{log_url}ct/v1/get-entries",
@@ -257,7 +260,12 @@ def get_entries(log_url: str, start: int, end: int) -> list:
         )
         r.raise_for_status()
         return r.json().get("entries", [])
-    except Exception:
+    except Exception as exc:
+        now = time.time()
+        if log_label and now - _last_get_entries_error.get(log_url, 0) > 30:
+            _last_get_entries_error[log_url] = now
+            with print_lock:
+                print(f"  {RED}[GET-ENTRIES FAIL]{RST} {log_label}: {exc}")
         return []
 
 
@@ -650,11 +658,19 @@ def poll_log(log: dict):
     current = tree_size  # start from the current tip; collect new entries only
     BATCH   = 256
     POLL    = 3          # seconds between tree-size checks
+    HEARTBEAT = 120      # seconds between "still waiting" pings when nothing moves
+    last_heartbeat = time.time()
 
     while running:
         try:
             new_size = get_tree_size(log_url, label)
             if new_size <= current:
+                now = time.time()
+                if now - last_heartbeat > HEARTBEAT:
+                    last_heartbeat = now
+                    with print_lock:
+                        print(f"  {GREY}[..]{RST} {label}: still at tip={current:,}, "
+                              f"no new signed tree head yet{RST}")
                 time.sleep(POLL)
                 continue
 
@@ -664,7 +680,7 @@ def poll_log(log: dict):
 
             while current < new_size and running:
                 end     = min(current + BATCH - 1, new_size - 1)
-                entries = get_entries(log_url, current, end)
+                entries = get_entries(log_url, current, end, label)
                 if entries:
                     process_entries(entries, log_name, log_source)
                     current = end + 1
@@ -756,7 +772,8 @@ def run():
 
     start_polling()
 
-    print(f"\n  {GREY}Streaming live. CT logs update every ~15-60s.{RST}")
+    print(f"\n  {GREY}Streaming live. Log operators publish a new signed tree head on their own")
+    print(f"  schedule (often 15-60 min, not seconds) -- expect quiet gaps between bursts.{RST}")
     print(f"  {GREY}{'domain':<57}  {'issuer':<37} {'days'}{RST}\n")
 
     try:
