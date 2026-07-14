@@ -52,13 +52,21 @@ from features.runtime_tracker import get_tracker
 from features.enrichment import get_enrichment_provider
 
 # ── CT LOGS ───────────────────────────────────────────────────────────────
+# CT logs are SHARDED BY CERTIFICATE EXPIRY date. A cert issued today with
+# ~90-day validity expires ~3 months out, so it lands in the shard covering
+# that future window -- shards for past windows go quiet and never grow again.
+# Keep this list on the shards covering [today + typical validity]:
+#   ~90-day certs (Let's Encrypt et al.) -> current half-year + next
+#   ~1-year certs                        -> next year's shards
+# Measured 2026-07-14: the 2025h2/2026h1 shards' STHs were 40-52 min stale and
+# near-frozen, while the shards below publish a new STH every ~1 min.
 CT_LOGS = [
-    {"name": "Google",     "log": "argon2026h1",  "url": "https://ct.googleapis.com/logs/us1/argon2026h1/"},
-    {"name": "Google",     "log": "xenon2026h1",  "url": "https://ct.googleapis.com/logs/eu1/xenon2026h1/"},
-    {"name": "Google",     "log": "argon2025h2",  "url": "https://ct.googleapis.com/logs/us1/argon2025h2/"},
-    {"name": "Google",     "log": "xenon2025h2",  "url": "https://ct.googleapis.com/logs/eu1/xenon2025h2/"},
+    {"name": "Google",     "log": "argon2026h2",  "url": "https://ct.googleapis.com/logs/us1/argon2026h2/"},
+    {"name": "Google",     "log": "xenon2026h2",  "url": "https://ct.googleapis.com/logs/eu1/xenon2026h2/"},
+    {"name": "Google",     "log": "argon2027h1",  "url": "https://ct.googleapis.com/logs/us1/argon2027h1/"},
+    {"name": "Google",     "log": "xenon2027h1",  "url": "https://ct.googleapis.com/logs/eu1/xenon2027h1/"},
     {"name": "Cloudflare", "log": "nimbus2026",   "url": "https://ct.cloudflare.com/logs/nimbus2026/"},
-    {"name": "Cloudflare", "log": "nimbus2025",   "url": "https://ct.cloudflare.com/logs/nimbus2025/"},
+    {"name": "Cloudflare", "log": "nimbus2027",   "url": "https://ct.cloudflare.com/logs/nimbus2027/"},
 ]
 
 # ── INFRA SKIP ────────────────────────────────────────────────────────────
