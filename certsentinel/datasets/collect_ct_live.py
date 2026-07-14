@@ -766,6 +766,46 @@ def stop_handler(sig, frame):
     sys.exit(0)
 
 
+def _open_append_csv(path: str, fieldnames: list):
+    """Open `path` for append with a DictWriter over `fieldnames`, reconciling
+    the on-disk header against the current schema first.
+
+      * new / empty file            -> write the header.
+      * existing header == schema    -> append, no header rewrite.
+      * existing header != schema    -> the file predates a schema change
+        (e.g. FeatureVector grew from 32 to 38 fields). Appending current-width
+        rows under the old header produces mixed-width rows that corrupt the
+        CSV and break pandas.read_csv downstream (the 2026-07 ct_live_features
+        drift). Rotate the stale file aside and start a fresh one with the
+        correct header instead of silently drifting.
+
+    Returns (file_handle, DictWriter).
+    """
+    existing_header = None
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        with open(path, "r", newline="", encoding="utf-8") as fh:
+            first_line = fh.readline()
+        if first_line:
+            existing_header = next(csv.reader([first_line]), None)
+
+    if existing_header is not None and existing_header != fieldnames:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = f"{path}.{stamp}.schema-mismatch.bak"
+        os.replace(path, backup)
+        with print_lock:
+            print(f"  {YEL}[SCHEMA]{RST} {os.path.basename(path)}: on-disk header "
+                  f"({len(existing_header)} cols) != current schema "
+                  f"({len(fieldnames)} cols). Rotated to "
+                  f"{os.path.basename(backup)}; starting a fresh file.")
+        existing_header = None  # path no longer exists -> fresh file below
+
+    fout = open(path, "a", newline="", encoding="utf-8")
+    writer = csv.DictWriter(fout, fieldnames=fieldnames)
+    if existing_header is None:
+        writer.writeheader()
+    return fout, writer
+
+
 def init_outputs():
     """Open the append-mode CSV logs. Callable by external drivers
     (ml/score_live_stream.py) that don't want run()'s console/signal setup —
@@ -774,18 +814,9 @@ def init_outputs():
     global writer, fout, writer_features, fout_features
 
     os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
-    file_exists = os.path.exists(OUTPUT_CSV)
-    fout   = open(OUTPUT_CSV, "a", newline="", encoding="utf-8")
-    writer = csv.DictWriter(fout, fieldnames=CSV_FIELDS)
-    if not file_exists:
-        writer.writeheader()
-
-    features_exist = os.path.exists(OUTPUT_FEATURES_CSV)
-    fout_features   = open(OUTPUT_FEATURES_CSV, "a", newline="", encoding="utf-8")
-    feature_fields  = ["domain"] + FeatureVector.feature_names()
-    writer_features = csv.DictWriter(fout_features, fieldnames=feature_fields)
-    if not features_exist:
-        writer_features.writeheader()
+    fout, writer = _open_append_csv(OUTPUT_CSV, CSV_FIELDS)
+    feature_fields = ["domain"] + FeatureVector.feature_names()
+    fout_features, writer_features = _open_append_csv(OUTPUT_FEATURES_CSV, feature_fields)
 
 
 def start_polling():
