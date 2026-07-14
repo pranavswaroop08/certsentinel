@@ -222,9 +222,13 @@ class PivotEngine:
                     result.shared_infra[ns_key] = []
                 result.shared_infra[ns_key] = list(ns_domains)
 
-            # Score + enqueue unvisited neighbors
+            # Score + enqueue unvisited neighbors. `score` already carries the
+            # decay accumulated over the previous hops, so one more hop decays
+            # it exactly once — giving the documented seed_score * decay^hops.
+            # (Multiplying by decay**next_hop here compounded to
+            # decay^(1+2+...+n) and under-weighted everything past hop 1.)
             next_hop  = hop + 1
-            next_score = score * (PROPAGATION_DECAY ** next_hop)
+            next_score = score * PROPAGATION_DECAY
 
             for neighbor in related:
                 if neighbor == seed_domain:
@@ -362,6 +366,8 @@ def print_pivot_report(result: PivotResult) -> None:
 if __name__ == "__main__":
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # report uses non-cp1252 glyphs
 
     logging.basicConfig(level=logging.INFO)
 

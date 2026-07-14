@@ -263,6 +263,41 @@ def _vowel_ratio(domain: str) -> float:
     return vowels / len(clean)
 
 
+def _contains_with_boundary(s: str, token: str) -> bool:
+    """Substring match that rejects accidental hits inside unrelated words.
+
+    Plain `token in s` fired on interior fragments ("login" in blogindex.com,
+    "defi" in shopdefine.com) — measured false positives. A match counts only
+    if BOTH of these hold:
+
+      1. At least one side of the match is a non-letter boundary (string
+         edge, dot, hyphen, digit). Keeps concatenations like
+         paypalsecure.com ("paypal" starts the label, "secure" ends it)
+         while dropping fragments buried mid-word on both sides.
+      2. The maximal alphabetic run containing the match is NOT itself a
+         dictionary word substantially longer (>= 2 chars) than the token —
+         "chase" inside "purchase" is the word purchase, not the brand;
+         but "accounts"/"updates" (inflections of the lure itself) still fire.
+    """
+    words = _get_wordlist()
+    start = s.find(token)
+    while start != -1:
+        end = start + len(token)
+        left_ok = start == 0 or not s[start - 1].isalpha()
+        right_ok = end == len(s) or not s[end].isalpha()
+        if left_ok or right_ok:
+            lo, hi = start, end
+            while lo > 0 and s[lo - 1].isalpha():
+                lo -= 1
+            while hi < len(s) and s[hi].isalpha():
+                hi += 1
+            run = s[lo:hi]
+            if not (run != token and len(run) >= len(token) + 2 and run in words):
+                return True
+        start = s.find(token, start + 1)
+    return False
+
+
 def _brand_in_subdomain(labels: list[str]) -> bool:
     """True if a brand token appears in a subdomain label, not the
     registrable domain itself (e.g. paypal.secure-x.com fires;
@@ -270,12 +305,12 @@ def _brand_in_subdomain(labels: list[str]) -> bool:
     if len(labels) < 3:
         return False
     sub = ".".join(labels[:-2])
-    return any(b in sub for b in BRAND_KEYWORDS)
+    return any(_contains_with_boundary(sub, b) for b in BRAND_KEYWORDS)
 
 
 def _suspicious_keyword_count(domain: str) -> int:
     """Count of phishing-lure tokens present in the domain string."""
-    return sum(kw in domain for kw in SUSPICIOUS_KEYWORDS)
+    return sum(_contains_with_boundary(domain, kw) for kw in SUSPICIOUS_KEYWORDS)
 
 
 def _brand_edit_combo(edit_distance: float, tld_risk_score: float) -> float:
@@ -436,7 +471,7 @@ def build_model_a_features(domain: str) -> dict:
     return {
         "tld_risk_score": TLD_RISK.get(tld, 0.3),
         "tld_category": _tld_category(tld),
-        "brand_keyword_present": int(any(b in clean for b in BRAND_KEYWORDS)),
+        "brand_keyword_present": int(any(_contains_with_boundary(clean, b) for b in BRAND_KEYWORDS)),
         "brand_in_subdomain": int(_brand_in_subdomain(labels)),
         "edit_distance": float(edit_dist),
         "brand_edit_min_normalized": _brand_edit_min_normalized(edit_dist, nearest_brand),
@@ -570,7 +605,14 @@ def build_features(
     cert_serial = None
     if parsed_cert is not None:
         issuer_cn = (parsed_cert.issuer_cn or "").strip().lower()
-        issuer_org = getattr(parsed_cert, "issuer_org", "").strip().lower()
+        # issuer_org may be present-but-None (ParsedCertificate with no O
+        # attribute) — getattr's default only covers a MISSING attribute, so
+        # coalesce explicitly. Legacy ParsedCert names the field issuer_o.
+        issuer_org = (
+            getattr(parsed_cert, "issuer_org", None)
+            or getattr(parsed_cert, "issuer_o", None)
+            or ""
+        ).strip().lower()
         
         # Robust LE detection matching LETSENCRYPT_ISSUER_CNS logic
         fv.issuer_is_letsencrypt = (

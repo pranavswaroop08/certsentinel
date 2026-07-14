@@ -220,6 +220,16 @@ class ModelB:
                 f"input frame (expected some of {MODEL_B_FEATURES})"
             )
 
+        if len(df) == 0:
+            # A 0-row frame would reach IsolationForest.score_samples and
+            # raise; an empty batch is a valid no-op, so return the empty
+            # result frame with the contract columns instead.
+            out = pd.DataFrame(index=df.index)
+            out["s_infra"] = pd.Series(dtype=float)
+            out["method"] = pd.Series(dtype=object)
+            out["reasons"] = pd.Series(dtype=object)
+            return out
+
         if recalibrate is None:
             recalibrate = len(df) >= RECALIBRATE_MIN
         if recalibrate and len(df) >= 2:

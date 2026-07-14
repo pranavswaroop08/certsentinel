@@ -162,6 +162,17 @@ def predict(
     if missing_b:
         raise ValueError(f"input missing Model B cert/graph columns: {missing_b}")
 
+    if len(df) == 0:
+        # An empty batch is a valid no-op; featurizing it would produce a
+        # column-less frame and crash on the MODEL_A_FEATURES selection.
+        cols = ["domain", "registrable", "p_lex", "s_infra", "infra_score",
+                "model_b_method", "model_b_reasons"]
+        if checkpoint:
+            cols += ["lexical_score", "final_score"]
+        if explain:
+            cols += ["model_a_reasons"]
+        return pd.DataFrame(columns=cols)
+
     domains = df["domain"].astype(str)
 
     # ---- Model A: normalize host -> registrable, then featurize + predict ----
