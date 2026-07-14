@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 import certifi
 import requests
+import urllib3
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.x509.oid import NameOID
@@ -187,9 +188,29 @@ if ENABLE_SQS:
     _sqs = SQSProducer()
 
 
-SESSION = requests.Session()
-SESSION.verify = certifi.where()
-SESSION.headers.update({"User-Agent": "CertSentinel/1.0"})
+# One Session per poll thread: requests.Session is NOT thread-safe, and the six
+# log threads sharing one session corrupted pooled connections (RemoteDisconnected
+# bursts). Each session retries transient failures (connection drops, DNS blips,
+# 429/5xx) with backoff instead of surfacing them to the poll loop.
+_thread_local = threading.local()
+
+
+def _session() -> requests.Session:
+    s = getattr(_thread_local, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.verify = certifi.where()
+        s.headers.update({"User-Agent": "CertSentinel/1.0"})
+        retry = urllib3.util.Retry(
+            total=4, connect=4, read=2,
+            backoff_factor=1.5,                      # 0s, 1.5s, 3s, 6s
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET"],
+        )
+        adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+        s.mount("https://", adapter)
+        _thread_local.session = s
+    return s
 
 # ── ANSI COLOURS ──────────────────────────────────────────────────────────
 GRN  = "\033[92m"
@@ -233,7 +254,7 @@ _last_tree_size_error: dict[str, float] = {}   # log_url -> last time we printed
 
 def get_tree_size(log_url: str, log_label: str | None = None) -> int:
     try:
-        r = SESSION.get(f"{log_url}ct/v1/get-sth", timeout=10)
+        r = _session().get(f"{log_url}ct/v1/get-sth", timeout=10)
         r.raise_for_status()
         return r.json()["tree_size"]
     except Exception as exc:
@@ -253,7 +274,7 @@ _last_get_entries_error: dict[str, float] = {}
 
 def get_entries(log_url: str, start: int, end: int, log_label: str | None = None) -> list:
     try:
-        r = SESSION.get(
+        r = _session().get(
             f"{log_url}ct/v1/get-entries",
             params={"start": start, "end": end},
             timeout=20,
@@ -647,9 +668,15 @@ def poll_log(log: dict):
 
     label = f"{log_source}/{log_name}"
     tree_size = get_tree_size(log_url, label)
-    if tree_size == 0:
+    while tree_size == 0 and running:
+        # Don't kill the thread on a startup blip -- keep retrying so a
+        # transient DNS/connection failure can't silently disable a log
+        # for the whole run.
         with print_lock:
-            print(f"  {RED}[SKIP]{RST} {log_source} / {log_name} — unreachable")
+            print(f"  {RED}[RETRY]{RST} {label} — unreachable, retrying in 30s")
+        time.sleep(30)
+        tree_size = get_tree_size(log_url, label)
+    if not running:
         return
 
     with print_lock:
@@ -657,7 +684,8 @@ def poll_log(log: dict):
 
     current = tree_size  # start from the current tip; collect new entries only
     BATCH   = 256
-    POLL    = 3          # seconds between tree-size checks
+    POLL    = 20         # seconds between tree-size checks (STHs publish every
+                         # ~15-60 min; 3s polling just hammered the endpoints)
     HEARTBEAT = 120      # seconds between "still waiting" pings when nothing moves
     last_heartbeat = time.time()
 
