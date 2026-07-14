@@ -719,7 +719,10 @@ def poll_log(log: dict):
                 entries = get_entries(log_url, current, end, label)
                 if entries:
                     process_entries(entries, log_name, log_source)
-                    current = end + 1
+                    # Logs may return fewer entries than requested (RFC 6962
+                    # allows capping; Google caps well below 256). Advance by
+                    # what actually arrived or every unreturned cert is skipped.
+                    current += len(entries)
                 else:
                     time.sleep(1)
                     break

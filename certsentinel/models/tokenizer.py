@@ -50,13 +50,19 @@ def tokenize(domain: str) -> list[int]:
     """
     tokens = [CLS_ID]
 
-    for ch in domain.lower():
+    # NOTE: classify ASCII vs non-ASCII BEFORE lowercasing. str.lower() folds
+    # some Unicode chars into ASCII (U+212A KELVIN SIGN -> 'k', U+017F -> 's'),
+    # which would erase the [UNI] homoglyph signal for exactly the confusable
+    # characters this token exists to catch. ASCII-only .lower() per char is
+    # byte-identical to the old behavior for all-ASCII domains, so existing
+    # checkpoints see an unchanged input distribution.
+    for ch in domain:
         if ord(ch) > 127:
             # Non-ASCII → explicit Unicode homoglyph signal
             tokens.append(UNI_ID)
         else:
-            # ASCII → look up in vocab, fall back to UNK (not PAD)
-            tokens.append(CHAR_TO_IDX.get(ch, UNK_ID))
+            # ASCII → lowercase, look up in vocab, fall back to UNK (not PAD)
+            tokens.append(CHAR_TO_IDX.get(ch.lower(), UNK_ID))
 
     # Truncate if too long (preserve CLS at start)
     if len(tokens) > MAX_LENGTH:
