@@ -475,7 +475,10 @@ def build_transformer_side_features(domain: str) -> dict:
     """
     clean = str(domain).lower().strip()
     labels = clean.split(".")
-    core = labels[0]
+    # max_consonant_run targets the name the registrant CHOSE (DGA tell), so it
+    # must read the SLD. labels[0] was the leftmost label, which made the same
+    # registrable score differently depending on its subdomain ("www" -> run 3).
+    core = labels[-2] if len(labels) >= 2 else labels[0]
 
     return {
         "entropy": _shannon_entropy(clean.replace(".", "")),

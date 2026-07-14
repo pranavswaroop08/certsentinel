@@ -621,21 +621,33 @@ def _clean_domain(raw: str) -> Optional[str]:
     return raw
 
 
+# Offline PSL snapshot, same configuration as ml.build_model_a_corpus_v2._EXTRACT
+# so both paths agree on what the registrable domain is.
+import tldextract
+
+_TLD_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), include_psl_private_domains=True)
+
+
 def _split_domain(domain: str) -> tuple[str, str, str]:
     """
-    Returns (subdomain, sld, tld).
-    Handles simple cases; not a full PSL parser.
+    Returns (subdomain, sld, tld), PSL-aware: multi-part public suffixes
+    split correctly ("paypal.co.uk" -> ("", "paypal", "co.uk"),
+    "login.paypal.co.uk" -> ("login", "paypal", "co.uk")).
+
+    Falls back to a naive last-dot split when the PSL yields no suffix
+    (single-label names, raw IPs, unknown TLDs) so the return shape and
+    behavior for those inputs match the previous implementation.
     """
+    ext = _TLD_EXTRACT(domain)
+    if ext.suffix and ext.domain:
+        return (ext.subdomain, ext.domain, ext.suffix)
+
     parts = domain.split(".")
     if len(parts) == 1:
         return ("", domain, "")
     if len(parts) == 2:
         return ("", parts[0], parts[1])
-    # e.g. login.paypal.com → subdomain=login, sld=paypal, tld=com
-    tld = parts[-1]
-    sld = parts[-2]
-    subdomain = ".".join(parts[:-2])
-    return (subdomain, sld, tld)
+    return (".".join(parts[:-2]), parts[-2], parts[-1])
 
 
 def _parse_epoch(ts) -> Optional[datetime]:
