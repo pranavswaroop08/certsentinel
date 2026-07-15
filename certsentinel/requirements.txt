@@ -41,3 +41,18 @@ cryptography>=42.0     # X.509 parse (parsing/x509_parser.py, parsing/live_cert.
 # --- enrichment (Stage 2) ---
 dnspython>=2.4         # DNS lookups (features/enrichment.py)
 requests>=2.31         # RDAP HTTP calls
+certifi>=2024.0        # CA bundle for the CT collector's TLS sessions
+urllib3>=2.0           # retry/backoff on the CT poll sessions (datasets/collect_ct_live.py)
+
+# --- graph / campaign layer ---
+networkx>=3.0          # threat graph + pivot engine (pivot/pivot_engine.py)
+
+# --- live CT ingestion ---
+certstream>=1.12       # websocket CT feed (ingestion/ct_listener.py)
+
+# --- AWS deployment path (optional; only for aws/ + ingestion/*_producer.py) ---
+boto3>=1.34            # DynamoDB / SQS / Kinesis clients
+
+# --- optional acceleration ---
+# python-Levenshtein>=0.21   # faster edit distance; feature_builder falls back
+#                            # to a pure-Python implementation if absent

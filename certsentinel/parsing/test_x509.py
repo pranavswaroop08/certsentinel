@@ -527,26 +527,34 @@ class TestOutputShape:
 
     def test_no_derived_or_speculative_fields_exist(self, parser, basic_cert):
         parsed = parser.parse(to_pem(basic_cert))
+        # Semantic/derived judgments belong in feature_builder, not the parser.
+        # (path_length is a raw BasicConstraints field and IS exposed — see the
+        # field-set test below.)
         for removed_attr in (
             "issuer_is_letsencrypt", "is_self_signed", "is_precertificate",
             "embedded_sct_count", "key_usage", "extended_key_usage",
             "public_key_sha256", "sha1_fingerprint", "wildcard_domains",
-            "is_expired", "is_not_yet_valid", "path_length", "domains",
+            "is_expired", "is_not_yet_valid", "domains",
         ):
             assert not hasattr(parsed, removed_attr)
 
     def test_exactly_the_specified_field_set(self, parser, basic_cert):
+        # Contract test: the parser emits EXACTLY these raw-fact fields. Any
+        # add/remove is a deliberate schema change and must update this set
+        # (kept in sync with parsing.x509_parser.ParsedCertificate).
         parsed = parser.parse(to_pem(basic_cert))
         expected_fields = {
-            "fingerprint_sha256", "serial_number", "version",
-            "issuer_cn", "issuer_org", "issuer_country",
-            "subject_cn", "subject_org", "subject_country",
+            "fingerprint_sha256", "fingerprint_sha1", "serial_number", "version",
+            "issuer_dn", "issuer_cn", "issuer_org", "issuer_ou",
+            "issuer_country", "issuer_state", "issuer_locality",
+            "subject_dn", "subject_cn", "subject_org", "subject_ou",
+            "subject_country", "subject_state", "subject_locality",
             "not_before", "not_after",
             "validity_days", "hours_since_issuance",
             "san_domains", "san_count", "wildcard_present",
-            "public_key_type", "public_key_size",
-            "signature_algorithm",
-            "is_ca",
+            "public_key_algorithm", "public_key_type", "public_key_size", "public_key_curve",
+            "signature_algorithm", "signature_hash_algorithm",
+            "is_ca", "path_length",
             "subject_key_identifier", "authority_key_identifier",
             "parsing_warnings",
         }

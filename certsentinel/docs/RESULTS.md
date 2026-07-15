@@ -16,15 +16,33 @@ the findings are robust to both the bug fixes and the choice of seed.
 
 ## Thesis
 
-Phishing-detector evaluations in the literature are inflated by **dataset
-construction**: benign and phishing samples differ in trivial, non-semantic ways
-(domain length, character entropy, TLD mix) before any "phishing signal" is
-involved. A model — or a single feature — scores high by reading those
-confounds. When the confounds are controlled, most of the apparent detection
-evaporates, and sophisticated architectures collapse to the level of a length
-ruler. The contribution is a **methodology** for honest evaluation
-(aliveness-matched collection + confound-controlled corpora + confound-aware
-metrics), not a state-of-the-art detector.
+The contribution is two-part, and the second half depends on the first being
+told honestly.
+
+**Part 1 — most reported phishing-detection accuracy is dataset construction.**
+Benign and phishing samples differ in trivial, non-semantic ways (domain length,
+character entropy, TLD mix) before any "phishing signal" is involved. A model —
+or a single feature — scores high by reading those confounds. When they are
+controlled (aliveness-matched collection + confound-controlled corpora +
+confound-aware metrics), most of the apparent detection evaporates and
+sophisticated architectures collapse to the level of a length ruler: honest
+**string-only** detection caps at within-TLD AUC ≈ 0.57 (§1–§3, §5).
+
+**Part 2 — honest detection capacity exists, but it is not in the string.** The
+signal that survives holding the confounds constant lives in registration and
+infrastructure *evidence* — domain age, ASN/hosting reputation, certificate
+profile, and shared-infrastructure graph structure. Fusing those with the string
+signals lifts within-TLD AUC from 0.566 to **0.737** and pooled ROC from 0.704
+to **0.818** (§4b), and the gain *survives holding TLD constant*, so it is real
+evidence-based separation rather than confound echo. The practical reading:
+character-level phishing detection was never going to work alone; the discipline
+of honest evaluation is what makes it possible to say *where* the detectable
+signal actually is.
+
+This is not a claim of state-of-the-art absolute accuracy — the multimodal heads
+are in-distribution by construction and await live validation (§7) — but of a
+correctly-measured, confound-robust account of what phishing detection from CT
+telemetry can and cannot do.
 
 ---
 
@@ -252,5 +270,9 @@ brackets the results' sensitivity to implementation details.
 - **Ethics/provenance:** `docs/ethics_and_provenance.md` (confirm IRB determination
   with institution; re-verify source ToS at submission).
 - **Writing:** related-work survey (~40–60 papers) and the paper itself.
-- **Venue:** methodology + honest-null framing suits a security venue / workshop;
-  the contribution is explicitly not a SOTA detector.
+- **Venue:** methodology + confound-correction framing (Part 1) plus the
+  where-the-signal-lives result (Part 2, §4b) suits a security venue / workshop;
+  the contribution is a correctly-measured account, not a SOTA-accuracy claim.
+- **Reproduction:** [`docs/REPRODUCE.md`](REPRODUCE.md) gives the exact command
+  order (offline chain fully deterministic from frozen inputs; live chain
+  method-reproducible). Test suite green (`pytest parsing ml features`).

@@ -64,9 +64,17 @@ CROSSCHECK_FEEDS = {
 }
 
 VT_URL = "https://www.virustotal.com/api/v3/domains/{d}"
-CSV_COLS = ["registrable", "final_score", "lexical_score", "p_lex", "s_infra",
+CSV_COLS = ["registrable", "final_score_v2", "final_score", "lexical_score", "p_lex", "s_infra",
             "vt_malicious", "vt_suspicious", "vt_harmless", "vt_undetected",
             "vt_reputation", "vt_categories", "vt_status", "suggested_label", "label"]
+
+
+def _alert_score(r: dict) -> float:
+    """The score the alert decision was made on: the 5-signal final_score_v2
+    when present (current deployment stack), else the 3-signal final_score.
+    Keeps dedup/sort consistent with what score_live_stream.py alerted on."""
+    v2 = r.get("final_score_v2")
+    return float(v2) if v2 is not None else float(r["final_score"])
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +82,7 @@ CSV_COLS = ["registrable", "final_score", "lexical_score", "p_lex", "s_infra",
 # ---------------------------------------------------------------------------
 
 def unique_alerts(path: str) -> dict:
-    """Alert records deduped to one per registrable (highest final_score)."""
+    """Alert records deduped to one per registrable (highest alert score)."""
     uniq: dict = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -82,7 +90,7 @@ def unique_alerts(path: str) -> dict:
             if not r.get("alert"):
                 continue
             k = r["registrable"]
-            if k not in uniq or r["final_score"] > uniq[k]["final_score"]:
+            if k not in uniq or _alert_score(r) > _alert_score(uniq[k]):
                 uniq[k] = r
     return uniq
 
@@ -203,6 +211,7 @@ def build_csv(alerts: dict, cache: dict) -> None:
         sug = suggested_label(vt)
         rows.append({
             "registrable": d,
+            "final_score_v2": round(a["final_score_v2"], 4) if a.get("final_score_v2") is not None else "",
             "final_score": round(a["final_score"], 4),
             "lexical_score": round(a["lexical_score"], 4),
             "p_lex": round(a["p_lex"], 4),
@@ -218,7 +227,11 @@ def build_csv(alerts: dict, cache: dict) -> None:
             # Preserve human edits; else seed with the suggestion.
             "label": existing_labels.get(d, sug),
         })
-    df = pd.DataFrame(rows, columns=CSV_COLS).sort_values("final_score", ascending=False)
+    df = pd.DataFrame(rows, columns=CSV_COLS)
+    # sort by the effective alert score (v2 when present, else 3-signal)
+    _sort = pd.to_numeric(df["final_score_v2"], errors="coerce").fillna(
+        pd.to_numeric(df["final_score"], errors="coerce"))
+    df = df.assign(_s=_sort).sort_values("_s", ascending=False).drop(columns="_s")
     df.to_csv(LABELS_CSV, index=False)
     n_auto = sum(1 for r in rows if r["suggested_label"] == "phishing")
     n_review = sum(1 for r in rows if r["suggested_label"] == "review")
