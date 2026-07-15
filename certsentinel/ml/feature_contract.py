@@ -221,3 +221,42 @@ def apply_sentinels(df: pd.DataFrame) -> pd.DataFrame:
     if "registrar_risk_score" in out.columns:
         out.loc[out["registrar_risk_score"] == _REGISTRAR_DEFAULT, "registrar_risk_score"] = np.nan
     return out
+
+
+# ---------------------------------------------------------------------------
+# Enrichment head (deployment stack)
+# ---------------------------------------------------------------------------
+# Input contract for the supervised enrichment head measured/shipped by
+# ml/measure_deployment_stack.py and consumed at inference by
+# ml/predict_live.py. Shared here so measurement and deployment can never
+# drift. All five inputs are present in every live collector feature row.
+
+ENRICH_HEAD_FEATURES: list[str] = [
+    "domain_age_hours",
+    "registrar_risk_score",
+    "registrant_country_risk",
+    "current_ip_count",
+    "asn_rep",
+]
+_ENRICH_LOG = {"domain_age_hours", "current_ip_count"}  # heavy-tailed
+
+
+def enrich_head_matrix(df: pd.DataFrame) -> pd.DataFrame:
+    """Build the enrichment head's numeric matrix: sentinels -> NaN
+    (apply_sentinels), raw ASN -> curated reputation score, log1p on the
+    heavy-tailed columns. Missing source columns become all-NaN columns so the
+    caller's median imputation handles them uniformly."""
+    src = apply_sentinels(df)
+    out = pd.DataFrame(index=df.index)
+    out["domain_age_hours"] = pd.to_numeric(
+        src.get("domain_age_hours", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    out["registrar_risk_score"] = pd.to_numeric(
+        src.get("registrar_risk_score", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    out["registrant_country_risk"] = pd.to_numeric(
+        src.get("registrant_country_risk", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    out["current_ip_count"] = pd.to_numeric(
+        src.get("current_ip_count", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    out["asn_rep"] = df.get("asn", pd.Series(index=df.index, dtype=float)).map(asn_rep_score)
+    for c in _ENRICH_LOG:
+        out[c] = np.log1p(out[c].clip(lower=0))
+    return out[ENRICH_HEAD_FEATURES]

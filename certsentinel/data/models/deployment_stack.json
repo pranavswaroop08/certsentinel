@@ -1,0 +1,90 @@
+{
+  "signals": [
+    "lexical_score",
+    "p_lex",
+    "s_infra",
+    "s_infra_sup",
+    "s_enrich"
+  ],
+  "meta_weights": {
+    "lexical_score": 1.7902,
+    "p_lex": 1.9056,
+    "s_infra": -0.2816,
+    "s_infra_sup": 5.6726,
+    "s_enrich": 4.6488
+  },
+  "meta_intercept": -5.1848,
+  "threshold_max_f1": 0.2346,
+  "measured": {
+    "stack5_heldout": {
+      "roc_auc": 0.8180465191932336,
+      "pr_auc": 0.5763524909431499,
+      "f1": 0.5535465924895688,
+      "precision_at_base_rate": 0.06646266382507851,
+      "n": 2468,
+      "n_pos": 348,
+      "roc_auc_ci95": [
+        0.7901,
+        0.8443,
+        0.0541
+      ],
+      "pr_auc_ci95": [
+        0.5316,
+        0.6211,
+        0.0895
+      ]
+    },
+    "stack5_within_tld": {
+      "macro_auc": 0.7372,
+      "n_tlds": 5,
+      "n_rows_covered": 1317,
+      "unweighted_mean": 0.7603
+    },
+    "seed_variance": {
+      "runs": [
+        {
+          "seed": 42,
+          "pooled": 0.818,
+          "within_tld": 0.7372,
+          "pr": 0.5764
+        },
+        {
+          "seed": 43,
+          "pooled": 0.8251,
+          "within_tld": 0.7582,
+          "pr": 0.5793
+        },
+        {
+          "seed": 44,
+          "pooled": 0.8008,
+          "within_tld": 0.7245,
+          "pr": 0.5496
+        },
+        {
+          "seed": 45,
+          "pooled": 0.8224,
+          "within_tld": 0.7308,
+          "pr": 0.5815
+        },
+        {
+          "seed": 46,
+          "pooled": 0.8089,
+          "within_tld": 0.7116,
+          "pr": 0.565
+        }
+      ],
+      "pooled": {
+        "mean": 0.815,
+        "std": 0.0101
+      },
+      "within_tld": {
+        "mean": 0.7325,
+        "std": 0.0172
+      }
+    }
+  },
+  "caveats": [
+    "heads trained on the aliveness-matched eval set: in-distribution by construction; live validation via alert labeling still required",
+    "domain_age_hours partially encodes source composition; live benign traffic skews newer than eval benign, so live age discrimination will be lower than measured"
+  ]
+}

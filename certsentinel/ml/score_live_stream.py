@@ -129,6 +129,13 @@ def main() -> None:
     print(f"{BOLD}  CertSentinel — live CT stream scoring (3-signal fusion){RST}")
     print(f"{'=' * 60}")
     print(f"  fusion    : logistic {fusion['weights']}  b={fusion['intercept']}")
+    from ml.predict_live import _load_deployment_stack
+    _stack = _load_deployment_stack()
+    if _stack is not None:
+        print(f"  stack     : 5-signal multimodal (final_score_v2 drives alerts; "
+              f"measured within-TLD 0.737 vs 0.566 3-signal)")
+    else:
+        print(f"  stack     : 3-signal only (no deployment_stack artifact)")
     print(f"  interval  : {args.interval:.0f}s   alert >= {args.alert_threshold}")
     print(f"  output    : {args.out}")
     print(f"{'-' * 60}\n")
@@ -179,8 +186,14 @@ def main() -> None:
             n_batches += 1
             n_scored += len(scored)
 
+            has_v2 = "final_score_v2" in scored.columns
             for _, r in scored.iterrows():
-                alert = bool(r["final_score"] >= args.alert_threshold)
+                # the 5-signal multimodal score drives alerting when the
+                # deployment stack artifact is present (measured within-TLD
+                # 0.737 vs 0.566 for the 3-signal score); the 3-signal
+                # final_score is always recorded alongside for comparison.
+                alert_score = float(r["final_score_v2"]) if has_v2 else float(r["final_score"])
+                alert = bool(alert_score >= args.alert_threshold)
                 n_alerts += int(alert)
                 rec = {
                     "ts": ts,
@@ -195,26 +208,29 @@ def main() -> None:
                     "domains_in_batch": int(r["domains_in_batch"]),
                     "alert": alert,
                 }
+                if has_v2:
+                    rec["final_score_v2"] = r["final_score_v2"]
                 if args.explain and "model_a_reasons" in scored.columns:
                     rec["model_a_reasons"] = r["model_a_reasons"]
                 sink.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
 
+                v2s = f" v3sig={r['final_score']:.3f}" if has_v2 else ""
                 if alert:
                     reasons = ", ".join(
                         f"{x['feature']} p{x['percentile']}" for x in (r["model_b_reasons"] or [])
                     ) or "-"
                     print(f"  {RED}[ALERT]{RST} {str(r['domain'])[:50]:<52} "
-                          f"final={r['final_score']:.3f}  lex={r['lexical_score']:.3f} "
+                          f"final={alert_score:.3f}{v2s}  lex={r['lexical_score']:.3f} "
                           f"p_lex={r['p_lex']:.3f} s_infra={r['s_infra']:.3f}  {GREY}{reasons}{RST}")
                 else:
                     # every scored registrable is displayed, not just alerts —
                     # non-alert rows in dim grey so [ALERT] lines stand out
                     print(f"  {GREY}[  ok ] {str(r['domain'])[:50]:<52} "
-                          f"final={r['final_score']:.3f}  lex={r['lexical_score']:.3f} "
+                          f"final={alert_score:.3f}{v2s}  lex={r['lexical_score']:.3f} "
                           f"p_lex={r['p_lex']:.3f} s_infra={r['s_infra']:.3f}{RST}")
             sink.flush()
 
-            top = scored["final_score"].max()
+            top = scored["final_score_v2"].max() if has_v2 else scored["final_score"].max()
             print(f"{GREY}[{datetime.now(timezone.utc):%H:%M:%S}] batch {n_batches}: "
                   f"{len(scored)} registrables scored ({n_raw} raw SANs), max final={top:.3f}, "
                   f"alerts so far {n_alerts}, dropped {_subscriber.dropped}{RST}")

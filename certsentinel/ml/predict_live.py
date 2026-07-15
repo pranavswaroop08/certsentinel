@@ -146,6 +146,49 @@ def _load_model_b() -> ModelB:
     return _CACHE["model_b"]
 
 
+DEPLOYMENT_STACK_PATH = os.path.join(MODEL_DIR, "deployment_stack.joblib")
+
+
+def _load_deployment_stack():
+    """Optional 5-signal multimodal stack (ml/measure_deployment_stack.py).
+    Returns None when the artifact is absent — the 3-signal fusion then
+    remains the only final score."""
+    if "deployment_stack" not in _CACHE:
+        stack = None
+        try:
+            import joblib
+            if os.path.exists(DEPLOYMENT_STACK_PATH):
+                stack = joblib.load(DEPLOYMENT_STACK_PATH)
+        except Exception as e:  # artifact unreadable -> degrade to 3-signal
+            print(f"[predict_live] deployment stack unavailable: {e}", file=sys.stderr)
+        _CACHE["deployment_stack"] = stack
+    return _CACHE["deployment_stack"]
+
+
+def _deployment_v2_scores(stack, df: pd.DataFrame, lex, p_lex, s_infra):
+    """Compute final_score_v2 from the shipped 5-signal stack. Requires the
+    7 infra columns in `df`; enrichment columns degrade to the stored
+    training medians when absent."""
+    from ml.measure_fusion import infra_transform
+    from ml.feature_contract import enrich_head_matrix
+
+    if not all(c in df.columns for c in stack["infra_features"]):
+        return None
+    Xi = infra_transform(df[stack["infra_features"]].apply(pd.to_numeric, errors="coerce"))
+    Xi = Xi.fillna(pd.Series(stack["infra_impute_median"]))
+    Xe = enrich_head_matrix(df).fillna(pd.Series(stack["enrich_impute_median"]))
+    s_inf_sup = stack["head_infra"].predict_proba(Xi)[:, 1]
+    s_enrich = stack["head_enrich"].predict_proba(Xe)[:, 1]
+    S = pd.DataFrame({
+        "lexical_score": np.asarray(lex, dtype=float),
+        "p_lex": np.asarray(p_lex, dtype=float),
+        "s_infra": np.nan_to_num(np.asarray(s_infra, dtype=float), nan=0.5),
+        "s_infra_sup": s_inf_sup,
+        "s_enrich": s_enrich,
+    })
+    return stack["meta"].predict_proba(S[stack["signals"]])[:, 1]
+
+
 def predict(
     df: pd.DataFrame,
     alpha: float = DEFAULT_ALPHA,
@@ -210,6 +253,16 @@ def predict(
              + w["s_infra"] * s_infra + b)
         out["lexical_score"] = np.round(lex, 4)
         out["final_score"] = np.round(1.0 / (1.0 + np.exp(-z)), 4)
+
+        # ---- optional 5-signal multimodal stack (final_score_v2) ----
+        # Adds the supervised infra head + enrichment/freshness head measured
+        # in ml/measure_deployment_stack.py (held-out pooled ROC 0.818,
+        # within-TLD 0.737 vs 0.704/0.566 for the 3-signal fusion).
+        stack = _load_deployment_stack()
+        if stack is not None:
+            v2 = _deployment_v2_scores(stack, df, lex, p_lex, s_infra)
+            if v2 is not None:
+                out["final_score_v2"] = np.round(v2, 4)
 
     if explain:
         out["model_a_reasons"] = _model_a_reasons(booster, A)

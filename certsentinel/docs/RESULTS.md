@@ -117,6 +117,38 @@ cert/graph features as a 4th signal:
   (e.g. accumulated analyst feedback), **not** a deployment-faithful headline.
   Production headline stays the 3-signal number.
 
+### 4b. The deployed multimodal stack (`ml/measure_deployment_stack.py`, 2026-07-15)
+
+The headroom was cashed in: a 5-signal stack (3 base signals + the supervised
+infra head + an **enrichment/freshness head** over `domain_age_hours`,
+registrar/country risk, IP count, and curated ASN reputation — signals the live
+collector already computed but no model consumed) is now measured and shipped
+(`data/models/deployment_stack.joblib`), driving `final_score_v2` in
+`ml/predict_live.py` / `ml/score_live_stream.py`:
+
+| stack (held-out) | pooled ROC | **within-TLD macro** | OpenPhish-only | PR-AUC |
+|---|---|---|---|---|
+| 3-signal (string-only fusion) | 0.704 | 0.566 | 0.807 | 0.404 |
+| 4-signal (+infra head) | 0.772 | 0.662 | 0.851 | 0.537 |
+| **5-signal (+enrichment)** | **0.818** | **0.737** | **0.910** | 0.576 |
+
+Both step-ups are significant (paired Δ 4v3 +0.068 [CI +0.048, +0.087];
+5v4 +0.046 [CI +0.030, +0.063]). Seed variance (5 seeds): pooled 0.815 ± 0.010,
+within-TLD 0.733 ± 0.017. **The within-TLD gain (0.566 → 0.737) is the point:
+the improvement survives holding TLD constant, so it is real evidence-based
+detection (registration age, hosting shape, cert profile), not confound echo.**
+This *strengthens* the thesis rather than contradicting it: the string alone
+was never enough (§1–§3, §5); context signals are where honest detection
+capacity actually lives. Enrichment single-feature AUCs are reported for
+transparency (age 0.746 at 72.6% coverage; the rest ≤ 0.554).
+
+**Caveats (stored in the artifact):** the heads are trained on the
+aliveness-matched eval set — in-distribution by construction; and live benign
+CT traffic skews newer than the eval benign pool, so live discrimination from
+the age feature will be lower than measured and the alert threshold requires
+live calibration. Live validation (alert labeling on a post-fix collection) is
+the §7 re-quote task.
+
 ## 5. Failure modes are the confound  (`ml/failure_analysis.py`) — capstone
 
 At the max-F1 threshold (recall 0.53, FPR 0.21), **both error directions are

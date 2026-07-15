@@ -1,0 +1,210 @@
+{
+  "n_total": 4935,
+  "n_phish": 696,
+  "seed": 42,
+  "enrichment_single_feature_auc": {
+    "domain_age_hours": {
+      "auc": 0.7457,
+      "coverage": 0.726
+    },
+    "registrar_risk_score": {
+      "auc": 0.5365,
+      "coverage": 0.277
+    },
+    "registrant_country_risk": {
+      "auc": 0.5,
+      "coverage": 1.0
+    },
+    "current_ip_count": {
+      "auc": 0.5418,
+      "coverage": 1.0
+    },
+    "asn_rep": {
+      "auc": 0.5541,
+      "coverage": 0.595
+    }
+  },
+  "infra_head_standalone_heldout_roc": 0.7138,
+  "enrich_head_standalone_heldout_roc": 0.6695,
+  "stack3_current": {
+    "signals": [
+      "lexical_score",
+      "p_lex",
+      "s_infra"
+    ],
+    "weights": {
+      "lexical_score": 2.9379,
+      "p_lex": 1.2216,
+      "s_infra": 0.8715
+    },
+    "intercept": -4.3735,
+    "threshold": 0.2695,
+    "held_out": {
+      "roc_auc": 0.7040216330513988,
+      "pr_auc": 0.403649047124502,
+      "f1": 0.3753943217665615,
+      "precision_at_base_rate": 0.042006312602360006,
+      "n": 2468,
+      "n_pos": 348,
+      "roc_auc_ci95": [
+        0.6719,
+        0.7378,
+        0.066
+      ],
+      "pr_auc_ci95": [
+        0.3554,
+        0.4555,
+        0.1
+      ]
+    },
+    "within_tld": {
+      "macro_auc": 0.5658,
+      "n_tlds": 5,
+      "n_rows_covered": 1317,
+      "unweighted_mean": 0.6036
+    },
+    "openphish_only_roc": 0.8066
+  },
+  "stack4_plus_infra": {
+    "signals": [
+      "lexical_score",
+      "p_lex",
+      "s_infra",
+      "s_infra_sup"
+    ],
+    "weights": {
+      "lexical_score": 2.0348,
+      "p_lex": 1.6467,
+      "s_infra": 0.0596,
+      "s_infra_sup": 5.0235
+    },
+    "intercept": -4.4994,
+    "threshold": 0.2502,
+    "held_out": {
+      "roc_auc": 0.7716737150292778,
+      "pr_auc": 0.5371592864182937,
+      "f1": 0.49581239530988275,
+      "precision_at_base_rate": 0.08271181722417707,
+      "n": 2468,
+      "n_pos": 348,
+      "roc_auc_ci95": [
+        0.7418,
+        0.8015,
+        0.0597
+      ],
+      "pr_auc_ci95": [
+        0.4911,
+        0.5866,
+        0.0955
+      ]
+    },
+    "within_tld": {
+      "macro_auc": 0.6624,
+      "n_tlds": 5,
+      "n_rows_covered": 1317,
+      "unweighted_mean": 0.7043
+    },
+    "openphish_only_roc": 0.8508,
+    "roc_delta_vs_prev_ci95": [
+      0.0677,
+      0.048,
+      0.0874,
+      1.0
+    ]
+  },
+  "stack5_plus_infra_enrich": {
+    "signals": [
+      "lexical_score",
+      "p_lex",
+      "s_infra",
+      "s_infra_sup",
+      "s_enrich"
+    ],
+    "weights": {
+      "lexical_score": 1.7959,
+      "p_lex": 1.6452,
+      "s_infra": -0.128,
+      "s_infra_sup": 4.9878,
+      "s_enrich": 4.0225
+    },
+    "intercept": -4.9152,
+    "threshold": 0.21,
+    "held_out": {
+      "roc_auc": 0.8180465191932336,
+      "pr_auc": 0.5763524909431499,
+      "f1": 0.5535465924895688,
+      "precision_at_base_rate": 0.06646266382507851,
+      "n": 2468,
+      "n_pos": 348,
+      "roc_auc_ci95": [
+        0.7901,
+        0.8443,
+        0.0541
+      ],
+      "pr_auc_ci95": [
+        0.5316,
+        0.6211,
+        0.0895
+      ]
+    },
+    "within_tld": {
+      "macro_auc": 0.7372,
+      "n_tlds": 5,
+      "n_rows_covered": 1317,
+      "unweighted_mean": 0.7603
+    },
+    "openphish_only_roc": 0.9096,
+    "roc_delta_vs_prev_ci95": [
+      0.0464,
+      0.0305,
+      0.0627,
+      1.0
+    ]
+  },
+  "stack5_seed_variance": {
+    "runs": [
+      {
+        "seed": 42,
+        "pooled": 0.818,
+        "within_tld": 0.7372,
+        "pr": 0.5764
+      },
+      {
+        "seed": 43,
+        "pooled": 0.8251,
+        "within_tld": 0.7582,
+        "pr": 0.5793
+      },
+      {
+        "seed": 44,
+        "pooled": 0.8008,
+        "within_tld": 0.7245,
+        "pr": 0.5496
+      },
+      {
+        "seed": 45,
+        "pooled": 0.8224,
+        "within_tld": 0.7308,
+        "pr": 0.5815
+      },
+      {
+        "seed": 46,
+        "pooled": 0.8089,
+        "within_tld": 0.7116,
+        "pr": 0.565
+      }
+    ],
+    "pooled": {
+      "mean": 0.815,
+      "std": 0.0101
+    },
+    "within_tld": {
+      "mean": 0.7325,
+      "std": 0.0172
+    }
+  },
+  "caveats": [
+    "heads trained on the aliveness-matched eval set: in-distribution by construction; live validation via alert labeling still required",
+    "domain_age_hours partially encodes source composition; live benign traffic skews newer than eval benign, so live age discrimination will be lower than measured"
+  ]
+}
