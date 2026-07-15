@@ -20,39 +20,39 @@
   "baseline": {
     "issuer_is_letsencrypt": {
       "median": 0.0,
-      "sigma": 0.4010596739388233
+      "sigma": 1.0
     },
     "validity_days": {
-      "median": 89.0,
-      "sigma": 122.61190269388263
+      "median": 184.0,
+      "sigma": 20.7564
     },
     "wildcard_present": {
       "median": 0.0,
-      "sigma": 0.31930147598657893
+      "sigma": 0.3581881457483221
     },
     "hours_since_issuance": {
-      "median": 6624.767262316667,
-      "sigma": 9819.291844856272
+      "median": 1.0922121038888888,
+      "sigma": 1.378902523026
     },
     "ns_degree": {
       "median": 0.0,
-      "sigma": 0.7145426546960315
+      "sigma": 0.7541589059221206
     },
     "shared_ip_count": {
       "median": 0.0,
-      "sigma": 0.7564783280181461
+      "sigma": 1.4439574155503967
     },
     "cert_reuse_partner_count": {
-      "median": 0.6931471805599453,
-      "sigma": 1.0276600098981747
+      "median": 0.0,
+      "sigma": 0.6544300636763646
     },
     "graph_component_size": {
-      "median": 2.1972245773362196,
-      "sigma": 0.7573500697954575
+      "median": 1.6094379124341003,
+      "sigma": 1.358492639076622
     },
     "asn_domain_count": {
-      "median": 1.791759469228055,
-      "sigma": 1.5440595148202316
+      "median": 1.3862943611198906,
+      "sigma": 2.0553200197963495
     }
   }
 }
