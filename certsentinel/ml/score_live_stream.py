@@ -12,7 +12,8 @@ Stage 7 three-signal combiner (ml/predict_live.py):
       -> predict(): lexical_score (CharTransformer) + p_lex (Model A)
                     + s_infra (Model B) -> final_score (calibrated logistic
                     fusion, frozen in fusion_measurement.json)
-      -> append JSONL + console alerts above --alert-threshold
+      -> append JSONL + print EVERY scored registrable with its final score
+         (dim grey), tagging [ALERT] in red at/above --alert-threshold
 
 The collector's raw CSV logs KEEP being written (they feed the Model B
 baseline refits and the multi-day accumulation pool); what changed is that
@@ -205,6 +206,12 @@ def main() -> None:
                     print(f"  {RED}[ALERT]{RST} {str(r['domain'])[:50]:<52} "
                           f"final={r['final_score']:.3f}  lex={r['lexical_score']:.3f} "
                           f"p_lex={r['p_lex']:.3f} s_infra={r['s_infra']:.3f}  {GREY}{reasons}{RST}")
+                else:
+                    # every scored registrable is displayed, not just alerts —
+                    # non-alert rows in dim grey so [ALERT] lines stand out
+                    print(f"  {GREY}[  ok ] {str(r['domain'])[:50]:<52} "
+                          f"final={r['final_score']:.3f}  lex={r['lexical_score']:.3f} "
+                          f"p_lex={r['p_lex']:.3f} s_infra={r['s_infra']:.3f}{RST}")
             sink.flush()
 
             top = scored["final_score"].max()
