@@ -7,6 +7,11 @@ from the scripts named in each subsection. **The eval pool is mid-accumulation
 and will be re-run for the definitive set.** The findings, however, are already
 stable and mutually reinforcing.
 
+**2026-07-15 regeneration:** every number in §1 and §3 was regenerated after an
+8-bug correctness audit (§9). Headline metrics moved by **< 0.005 AUC**, and
+seed variance over 5 seeds is now reported alongside the point estimates (§3) —
+the findings are robust to both the bug fixes and the choice of seed.
+
 ---
 
 ## Thesis
@@ -31,13 +36,13 @@ TLD+length-matched.
 
 | | naive | tld | tld_len |
 |---|---|---|---|
-| **Trained Model A (test AUC)** | 0.851 | 0.695 | **0.616** |
+| **Trained Model A (test AUC)** | 0.851 | 0.694 | **0.618** |
 | registrable_length alone | 0.831 | 0.705 | 0.504 |
 | char_entropy alone | 0.809 | 0.670 | 0.510 |
 | I(label; TLD) (bits) | 0.408 | 0 | 0 |
 
 - **A length ruler ≈ the full model** under naive sampling (0.831 vs 0.851).
-- **67%** of the naive above-chance signal is dataset construction.
+- **66%** of the naive above-chance signal is dataset construction.
 - Partial control can *manufacture* signal: `edit_distance` rises 0.51→0.58 under
   TLD-only matching, then collapses under full matching — matching must be
   complete, not token.
@@ -59,20 +64,44 @@ aliveness-matched eval set:
 - Confound-controlled CNN ≈ transformer (CIs overlap). **Our transformer is not
   meaningfully better than a simple CNN once training data is honest.**
 
-## 3. The honest fused number — and its residual confounds  (`ml/measure_fusion.py`)
+## 3. The honest fused number — within-TLD is the headline  (`ml/measure_fusion.py`)
 
-Three-signal logistic fusion (lexical / p_lex / s_infra), held-out, current pool:
+Three-signal logistic fusion (lexical / p_lex / s_infra), held-out, current pool.
 
-- **Pooled ROC-AUC 0.704** [95% CI 0.672–0.738]; OpenPhish-only **0.807**.
+**The primary number is the within-TLD macro AUC: 0.569 ± 0.009** (mean ± std
+over 5 split seeds; single-seed 0.566). That is the separation with TLD held
+constant — what the fusion detects that is *not* the TLD itself. The pooled
+ROC-AUC **0.705 ± 0.004** [95% CI 0.672–0.738 at seed 42] is reported as the
+TLD-confounded comparison, not as the headline, because the eval set carries
+residual I(label;TLD) ≈ 0.2 bits:
+
+- With TLD held constant the fusion separates no better than its *weakest*
+  single signal (s_infra 0.565) — the pooled−within gap (~0.14 AUC) is the
+  eval set's TLD imbalance being read back, most likely via Model A's
+  `tld_risk_score` / `tld_category`. The pooled number must never be quoted
+  naked.
+- OpenPhish-only pooled ROC **0.802 ± 0.012**.
 - Single signals: lexical 0.695, p_lex 0.628, s_infra 0.565.
-- **TLD-confound ablation:** within-TLD macro AUC **0.566** vs pooled 0.704. With
-  TLD held constant, the fusion separates no better than its *weakest* single
-  signal (s_infra 0.565). **A large part of the headline is the eval set's TLD
-  imbalance** (I(label;TLD) ≈ 0.2 bits on daily batches), most likely via Model
-  A's `tld_risk_score` / `tld_category`. The fused AUC must be reported paired
-  with this number, never naked.
 - Freshness `domain_age_hours` AUC ~0.8 on the set, but **no model consumes it**
   (reported so the number can't be dismissed as an age proxy).
+
+### Seed variance (seeds 42–46, `data/processed/seed_variance.json`)
+
+| metric | mean ± std | min–max |
+|---|---|---|
+| Model A AUC (v2_tld, full retrain per seed) | 0.694 ± 0.003 | 0.692–0.698 |
+| Model A F1 | 0.610 ± 0.006 | 0.601–0.615 |
+| Model A .com-only AUC | 0.713 ± 0.003 | 0.710–0.716 |
+| Fusion pooled ROC-AUC | 0.705 ± 0.004 | 0.701–0.712 |
+| Fusion PR-AUC | 0.383 ± 0.019 | 0.356–0.404 |
+| **Fusion within-TLD macro AUC** | **0.569 ± 0.009** | 0.560–0.581 |
+| Fusion OpenPhish-only ROC | 0.802 ± 0.012 | 0.786–0.816 |
+
+Protocol: Model A is fully retrained per seed (train/test split + XGBoost RNG);
+the fusion scores are computed once (deterministic given the frozen models) and
+the calibration/held-out split + logistic fit are replayed per seed, exactly
+mirroring `measure_fusion.py`. Every headline claim is stable across seeds; the
+widest variance is PR-AUC (±0.019), driven by the still-small positive count.
 
 ## 4. Supervised infra head — measurable headroom, with a caveat  (`ml/measure_fusion.py`)
 
@@ -124,6 +153,13 @@ Paired attack on benign domains, with a random-ASCII control:
   thresholds do not transfer from a 17%-positive eval set to a ~0.1% live base
   rate.
 - Reported as a false-positive / base-rate analysis; no fabricated precision.
+- **Data caveat (post-audit):** these 104 alerts were collected before the
+  CT-collector cursor fix (§9) and therefore come from a ~5–12% subsample of
+  the stream biased toward the start of each STH batch. The qualitative
+  findings (no ground truth, base-rate ceiling, score non-separation) do not
+  depend on stream coverage, but alert *rates* should be re-quoted from a
+  post-fix collection before publication. The Model B baseline has already
+  been refit on post-fix data.
 
 ## 8. Not pursued, with reason
 
@@ -132,12 +168,43 @@ Paired attack on benign domains, with a random-ASCII control:
   length-matched data (max AUC 0.557; entropy corr r=+0.72 with length), so
   wiring them would re-import the length confound.
 
+## 9. Post-audit fixes and result stability (2026-07-14/15)
+
+A full-codebase correctness audit found and fixed 8 bugs; all headline numbers
+were then regenerated. **The findings survived unchanged** — the strongest
+robustness evidence this study has:
+
+| # | Fix (commit) | Result impact |
+|---|---|---|
+| 1 | CT collector skipped ~88–95% of certs — cursor advanced by requested batch size while logs cap `get-entries` responses (`6971e7e`) | Live-collection sections (§7, Model B) only; pre-fix live data is a biased subsample, flagged inline |
+| 2 | Tokenizer homoglyph bypass — Unicode chars that case-fold to ASCII (U+212A → `k`) evaded `[UNI]` (`6971e7e`) | §6 hardened; ASCII tokenization byte-identical, checkpoints unaffected |
+| 3 | `_split_domain` not PSL-aware — `paypal.co.uk` split as sld=`co` (`729f7a6`) | Legacy path metadata only; v2 corpus path already PSL-correct |
+| 4 | `max_consonant_run` computed on leftmost label, not the SLD (`729f7a6`) | On-disk analyst vector only; no trained model consumes side features |
+| 5 | Pivot decay compounded to `decay^(1+2+…+n)` instead of `decay^hops` (`c86955a`) | Campaign pivot module; not part of §1–§7 numbers |
+| 6 | `issuer_org=None` crash in feature builder (`c86955a`) | Robustness only |
+| 7 | Naive-substring brand/keyword features fired on interior word fragments — `blogindex`→"login", `shopdefine`→"defi", `purchase`→"chase" (`c86955a`) | **Corpora rebuilt from unchanged frozen corpus files, Model A retrained, fusion re-measured.** v2_tld AUC 0.6955→0.6942; fusion pooled 0.7044→0.7040; graduated series 0.851/0.694/0.618 (was 0.851/0.695/0.616). The substring hits were corpus noise, not signal — while live benign FPs on the affected patterns drop to the benign baseline |
+| 8 | Append-mode CSV header drift corrupted `ct_live_features.csv` when the schema grew (`4030060`) | Live collection integrity; schema now reconciled on open |
+
+Provenance: the frozen corpus files (`*_corpus.csv`) are byte-identical
+throughout — only derived feature datasets changed, and
+`model_a_v2_manifest.json` records the old→new dataset hashes with the fix
+commits in a `revisions` entry. The Model B baseline was refit on post-fix
+live data (`a11e0b0`).
+
+For an artifact evaluation, this section is the claim: **the numbers are not
+an artifact of the specific bugs present at measurement time.** A 0.001–0.004
+AUC movement under 8 correctness fixes, plus ±0.003–0.009 seed variance (§3),
+brackets the results' sensitivity to implementation details.
+
 ---
 
 ## Honesty ledger (what we report that most papers omit)
 
 - Bootstrap 95% CIs + paired-delta significance on every headline number.
-- The within-TLD ablation showing our *own* fused number is TLD-inflated.
+- Seed variance (5 seeds, mean ± std) on every headline number (§3).
+- The within-TLD ablation **as the headline**, showing our *own* pooled number
+  is TLD-inflated (§3).
+- A post-audit regeneration showing the results are stable under 8 bug fixes (§9).
 - Freshness AUC reported despite no model consuming it.
 - Architecture parity between our model and a simple CNN.
 - A live-deployment null result (feeds 0/104) rather than a cherry-picked demo.
@@ -147,6 +214,9 @@ Paired attack on benign domains, with a random-ASCII control:
 
 - **Definitive n:** finish multi-day accumulation (~1000 phishing target), re-run
   `measure_fusion.py` (all ablations run automatically).
+- **Live re-quote:** re-run the §7 alert-rate numbers on a post-collector-fix
+  collection (the fixed collector ingests the full stream, ~30× the pre-fix
+  volume; Model B baseline already refit on it).
 - **Ethics/provenance:** `docs/ethics_and_provenance.md` (confirm IRB determination
   with institution; re-verify source ToS at submission).
 - **Writing:** related-work survey (~40–60 papers) and the paper itself.

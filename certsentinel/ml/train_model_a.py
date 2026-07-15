@@ -53,7 +53,11 @@ def _paths(tag: str) -> dict:
     }
 
 
-def train(data_csv: str, drop_features: list[str] | None = None, tag: str = "") -> None:
+def train(data_csv: str, drop_features: list[str] | None = None, tag: str = "",
+          seed: int = 42) -> dict:
+    """Train Model A; returns the held-out metrics dict. `seed` drives both
+    the train/test split and the XGBoost RNG (default 42 = the frozen
+    artifacts; other seeds are for the seed-variance report)."""
     drop_features = drop_features or []
     features = [f for f in MODEL_A_FEATURES if f not in drop_features]
     df = pd.read_csv(data_csv)
@@ -69,7 +73,7 @@ def train(data_csv: str, drop_features: list[str] | None = None, tag: str = "") 
     dom = df["domain"].astype(str) if "domain" in df.columns else pd.Series([""] * len(df))
 
     X_tr, X_te, y_tr, y_te, _, dom_te = train_test_split(
-        X, y, dom, test_size=0.2, random_state=42, stratify=y
+        X, y, dom, test_size=0.2, random_state=seed, stratify=y
     )
 
     pos = int((y_tr == 1).sum())
@@ -88,7 +92,7 @@ def train(data_csv: str, drop_features: list[str] | None = None, tag: str = "") 
         early_stopping_rounds=20,
         tree_method="hist",
         device="cpu",
-        random_state=42,
+        random_state=seed,
     )
     model.fit(X_tr, y_tr, eval_set=[(X_te, y_te)], verbose=False)
     best_it = getattr(model, "best_iteration", None)
@@ -101,6 +105,7 @@ def train(data_csv: str, drop_features: list[str] | None = None, tag: str = "") 
     metrics = {
         "n_test": int(len(y_te)),
         "threshold": THRESHOLD,
+        "seed": seed,
         "auc": float(roc_auc_score(y_te, proba)),
         "f1": float(f1_score(y_te, pred)),
         "precision": float(precision_score(y_te, pred, zero_division=0)),
@@ -170,6 +175,7 @@ def train(data_csv: str, drop_features: list[str] | None = None, tag: str = "") 
     with open(paths["importance"], "w", encoding="utf-8") as fh:
         json.dump(importance, fh, indent=2)
     print(f"\nsaved model + contract + metrics + importance to {MODEL_DIR} (tag='{tag or 'default'}')")
+    return metrics
 
 
 def main() -> None:
@@ -179,9 +185,11 @@ def main() -> None:
     ap.add_argument("--data", default=DEFAULT_DATA)
     ap.add_argument("--drop-features", default="", help="comma-separated features to ablate")
     ap.add_argument("--tag", default="", help="suffix for output artifacts (e.g. matched, ablation)")
+    ap.add_argument("--seed", type=int, default=42,
+                    help="train/test split + XGBoost seed (42 = frozen artifacts)")
     args = ap.parse_args()
     drop = [f.strip() for f in args.drop_features.split(",") if f.strip()]
-    train(args.data, drop_features=drop, tag=args.tag)
+    train(args.data, drop_features=drop, tag=args.tag, seed=args.seed)
 
 
 if __name__ == "__main__":

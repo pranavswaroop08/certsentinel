@@ -29,7 +29,7 @@
         "auc_char_entropy": 0.8096
       },
       "dataset_csv": "model_a_v2_naive_dataset.csv",
-      "dataset_sha256": "8b203bfd55b72b77589e6f3b9846c65637d07765df8c653e59e403d3aa8cfbe0",
+      "dataset_sha256": "6b2d2cfcda49aac44933f35215b9edb99001e8ba798fb0448b8461cc7b87f625",
       "corpus_csv": "model_a_v2_naive_corpus.csv",
       "corpus_sha256": "073148771c240622682f68ee4eaeccc4fc453739c05d2184e6e54bfb9b5c0642"
     },
@@ -43,7 +43,7 @@
         "auc_char_entropy": 0.6722
       },
       "dataset_csv": "model_a_v2_tld_dataset.csv",
-      "dataset_sha256": "6e76415203aa21e4c47721bb8a4f04f3a35b9f9828ed6d37cf5c1f76f1e521b6",
+      "dataset_sha256": "da19575ff4641cb5472a7ce0c391b432f8afaef932aebdcf6db09cdab5f3552e",
       "corpus_csv": "model_a_v2_tld_corpus.csv",
       "corpus_sha256": "c561f954016cc614e6ddedb3b7a254096184bad2ef03e2e9404d3759bb6e6ef0"
     },
@@ -57,9 +57,42 @@
         "auc_char_entropy": 0.51
       },
       "dataset_csv": "model_a_v2_tld_len_dataset.csv",
-      "dataset_sha256": "665243993e9c6e76a87cc99ca86cf753e9fc0033b9490baf5568c80e1cd55ed5",
+      "dataset_sha256": "05fe97ed7a9c6321ab95b09ec75305053ea2c4839a4baaf560db325e1bb1b0aa",
       "corpus_csv": "model_a_v2_tld_len_corpus.csv",
       "corpus_sha256": "4f49b955332a0f818b6919d62d6e5c746713fe8f2bccc19d7ace13f99237b6d5"
     }
-  }
+  },
+  "revisions": [
+    {
+      "utc": "2026-07-15T04:25:55.985857+00:00",
+      "what": "tld / tld_len dataset feature columns regenerated from the UNCHANGED frozen corpora after the boundary-aware brand/keyword matching fix in features.feature_builder (_contains_with_boundary). Corpus files and their sha256 are untouched; only derived dataset_sha256 updated. Models retrained on the regenerated datasets; held-out AUC moved 0.6955 -> 0.6942 (v2_tld), i.e. statistically unchanged.",
+      "code_commits": {
+        "feature_fix_and_dataset_rebuild": "c86955a",
+        "collector_and_tokenizer_fixes": "6971e7e",
+        "psl_split_and_consonant_run": "729f7a6",
+        "csv_schema_reconcile": "4030060",
+        "model_b_baseline_refit": "a11e0b0"
+      },
+      "dataset_sha256_changes": {
+        "tld": {
+          "old": "6e76415203aa21e4c47721bb8a4f04f3a35b9f9828ed6d37cf5c1f76f1e521b6",
+          "new": "da19575ff4641cb5472a7ce0c391b432f8afaef932aebdcf6db09cdab5f3552e"
+        },
+        "tld_len": {
+          "old": "665243993e9c6e76a87cc99ca86cf753e9fc0033b9490baf5568c80e1cd55ed5",
+          "new": "05fe97ed7a9c6321ab95b09ec75305053ea2c4839a4baaf560db325e1bb1b0aa"
+        }
+      }
+    },
+    {
+      "utc": "2026-07-15T04:33:14.099742+00:00",
+      "what": "naive dataset feature columns also regenerated from its unchanged frozen corpus (same boundary-matching fix), so the full graduated series (naive/tld/tld_len) is post-fix consistent. confound_ablation.json re-run: 0.8505 / 0.6942 / 0.6175 (pre-fix: 0.851 / 0.695 / 0.616).",
+      "dataset_sha256_changes": {
+        "naive": {
+          "old": "8b203bfd55b72b77589e6f3b9846c65637d07765df8c653e59e403d3aa8cfbe0",
+          "new": "6b2d2cfcda49aac44933f35215b9edb99001e8ba798fb0448b8461cc7b87f625"
+        }
+      }
+    }
+  ]
 }

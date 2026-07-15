@@ -1,0 +1,143 @@
+{
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "protocol": {
+    "model_a": "full retrain per seed (train/test split + XGBoost RNG), same code path as ml/train_model_a.py",
+    "fusion": "scores computed once (deterministic given frozen models); per-seed calibration/held-out split + logistic fit replays ml/measure_fusion.py exactly (test_size=0.5, stratified)"
+  },
+  "model_a_v2_tld": {
+    "runs": [
+      {
+        "seed": 42,
+        "auc": 0.6941798282871486,
+        "f1": 0.6011270366286904,
+        "precision": 0.6637359664547545,
+        "recall": 0.5493115414754282,
+        "com_only_auc": 0.7149366537216044
+      },
+      {
+        "seed": 43,
+        "auc": 0.6954516648840003,
+        "f1": 0.6154215133709078,
+        "precision": 0.6626210458360232,
+        "recall": 0.5744990484719579,
+        "com_only_auc": 0.7099415154404223
+      },
+      {
+        "seed": 44,
+        "auc": 0.6914923652088397,
+        "f1": 0.6066281544542415,
+        "precision": 0.6640042598509052,
+        "recall": 0.5583790439941789,
+        "com_only_auc": 0.7124339023638505
+      },
+      {
+        "seed": 45,
+        "auc": 0.692889027288715,
+        "f1": 0.6148964195904683,
+        "precision": 0.6610453141091658,
+        "recall": 0.5747705395119768,
+        "com_only_auc": 0.7104488170012415
+      },
+      {
+        "seed": 46,
+        "auc": 0.6980161068227465,
+        "f1": 0.6121929026387625,
+        "precision": 0.6682558601509734,
+        "recall": 0.564808596373405,
+        "com_only_auc": 0.7164035247750129
+      }
+    ],
+    "auc": {
+      "mean": 0.6944,
+      "std": 0.0025,
+      "min": 0.6915,
+      "max": 0.698
+    },
+    "f1": {
+      "mean": 0.6101,
+      "std": 0.0061,
+      "min": 0.6011,
+      "max": 0.6154
+    },
+    "com_only_auc": {
+      "mean": 0.7128,
+      "std": 0.0028,
+      "min": 0.7099,
+      "max": 0.7164
+    }
+  },
+  "fusion_3signal": {
+    "runs": [
+      {
+        "seed": 42,
+        "pooled_roc_auc": 0.704,
+        "pr_auc": 0.4036,
+        "within_tld_macro_auc": 0.5658,
+        "within_tld_n_tlds": 5,
+        "openphish_only_roc": 0.8066
+      },
+      {
+        "seed": 43,
+        "pooled_roc_auc": 0.7066,
+        "pr_auc": 0.3733,
+        "within_tld_macro_auc": 0.5805,
+        "within_tld_n_tlds": 3,
+        "openphish_only_roc": 0.7857
+      },
+      {
+        "seed": 44,
+        "pooled_roc_auc": 0.7035,
+        "pr_auc": 0.3564,
+        "within_tld_macro_auc": 0.5758,
+        "within_tld_n_tlds": 4,
+        "openphish_only_roc": 0.8161
+      },
+      {
+        "seed": 45,
+        "pooled_roc_auc": 0.7115,
+        "pr_auc": 0.3926,
+        "within_tld_macro_auc": 0.56,
+        "within_tld_n_tlds": 3,
+        "openphish_only_roc": 0.8077
+      },
+      {
+        "seed": 46,
+        "pooled_roc_auc": 0.7011,
+        "pr_auc": 0.3913,
+        "within_tld_macro_auc": 0.5609,
+        "within_tld_n_tlds": 4,
+        "openphish_only_roc": 0.7929
+      }
+    ],
+    "pooled_roc_auc": {
+      "mean": 0.7053,
+      "std": 0.004,
+      "min": 0.7011,
+      "max": 0.7115
+    },
+    "pr_auc": {
+      "mean": 0.3834,
+      "std": 0.0186,
+      "min": 0.3564,
+      "max": 0.4036
+    },
+    "within_tld_macro_auc": {
+      "mean": 0.5686,
+      "std": 0.0091,
+      "min": 0.56,
+      "max": 0.5805
+    },
+    "openphish_only_roc": {
+      "mean": 0.8018,
+      "std": 0.0123,
+      "min": 0.7857,
+      "max": 0.8161
+    }
+  }
+}
