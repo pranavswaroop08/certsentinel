@@ -8,3 +8,6 @@ certsentinel/data/processed/*
 certsentinel/data/models/*
 
 .env
+# generated dashboard (regenerate with dashboard/build_dashboard.py)
+certsentinel/dashboard/dashboard.html
+dashboard/dashboard.html
