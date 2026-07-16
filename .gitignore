@@ -22,3 +22,9 @@ paper/*.pdf
 paper/*.fls
 paper/*.fdb_latexmk
 paper/*.synctex.gz
+
+# report build artifacts
+report/node_modules/
+report/package-lock.json
+report/package.json
+report/*.pdf
