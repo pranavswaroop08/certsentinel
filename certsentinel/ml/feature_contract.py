@@ -233,10 +233,11 @@ def apply_sentinels(df: pd.DataFrame) -> pd.DataFrame:
 
 ENRICH_HEAD_FEATURES: list[str] = [
     "domain_age_hours",
-    "registrar_risk_score",
-    "registrant_country_risk",
-    "current_ip_count",
-    "asn_rep",
+    "age_known",              # 1.0 when RDAP age resolved; live coverage is ~26%
+    "registrar_risk_score",   # vs 73% on the eval set, so the head must be able
+    "registrant_country_risk",  # to discount imputed-age rows (2026-07-15 audit:
+    "current_ip_count",       # missing age imputed to the eval median made
+    "asn_rep",                # amazon.com score as a median-age domain)
 ]
 _ENRICH_LOG = {"domain_age_hours", "current_ip_count"}  # heavy-tailed
 
@@ -250,6 +251,8 @@ def enrich_head_matrix(df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(index=df.index)
     out["domain_age_hours"] = pd.to_numeric(
         src.get("domain_age_hours", pd.Series(index=df.index, dtype=float)), errors="coerce")
+    # indicator BEFORE imputation: age resolved (post-sentinel non-NaN) -> 1.0
+    out["age_known"] = out["domain_age_hours"].notna().astype(float)
     out["registrar_risk_score"] = pd.to_numeric(
         src.get("registrar_risk_score", pd.Series(index=df.index, dtype=float)), errors="coerce")
     out["registrant_country_risk"] = pd.to_numeric(

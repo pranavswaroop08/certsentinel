@@ -170,10 +170,17 @@ def _deployment_v2_scores(stack, df: pd.DataFrame, lex, p_lex, s_infra):
     7 infra columns in `df`; enrichment columns degrade to the stored
     training medians when absent."""
     from ml.measure_fusion import infra_transform
-    from ml.feature_contract import enrich_head_matrix
+    from ml.feature_contract import ENRICH_HEAD_FEATURES, enrich_head_matrix
 
     if not all(c in df.columns for c in stack["infra_features"]):
         return None
+    # Contract check: the artifact's enrichment schema must match the code's
+    # enrich_head_matrix output, else the head would score misaligned columns.
+    if stack.get("enrich_features") != ENRICH_HEAD_FEATURES:
+        raise ValueError(
+            "deployment_stack contract drift: artifact enrich_features != "
+            f"feature_contract.ENRICH_HEAD_FEATURES.\n saved: {stack.get('enrich_features')}"
+            f"\n code:  {ENRICH_HEAD_FEATURES}\nRe-run ml/measure_deployment_stack.py.")
     Xi = infra_transform(df[stack["infra_features"]].apply(pd.to_numeric, errors="coerce"))
     Xi = Xi.fillna(pd.Series(stack["infra_impute_median"]))
     Xe = enrich_head_matrix(df).fillna(pd.Series(stack["enrich_impute_median"]))

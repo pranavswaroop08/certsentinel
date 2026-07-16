@@ -384,7 +384,15 @@ def main() -> None:
     ap.add_argument("--score", action="store_true", help="compute precision from adjudicated CSV")
     ap.add_argument("--delay", type=float, default=16.0,
                     help="seconds between VT calls (free tier = 4/min -> 16s)")
+    ap.add_argument("--input", default=None,
+                    help="alerts JSONL to read (default: output/live_scores.jsonl, which is "
+                         "append-mode across every collection session). Point this at an "
+                         "isolated single-run file to avoid mixing history into the label set.")
     args = ap.parse_args()
+
+    if args.input:
+        global ALERTS_IN
+        ALERTS_IN = os.path.abspath(args.input)
 
     if args.fetch:
         do_fetch(args)

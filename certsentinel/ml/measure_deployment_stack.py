@@ -74,6 +74,33 @@ MODEL_DIR = os.path.join(_ROOT, "data", "models")
 ARTIFACT_JOBLIB = os.path.join(MODEL_DIR, "deployment_stack.joblib")
 ARTIFACT_JSON = os.path.join(MODEL_DIR, "deployment_stack.json")
 
+# Deployment-degenerate feature exclusions (2026-07-15 live audit). The SHIPPED
+# supervised head may only consume PER-DOMAIN-INTRINSIC features whose live
+# distribution is commensurable with the eval distribution:
+#
+#   * hours_since_issuance — varies on the eval set (median 902h; phishing 679h
+#     vs benign 951h -> "younger cert = phishing-ward") but the live scorer
+#     reads certs AT ISSUANCE (live median 2.1h for every row): in deployment
+#     it is a constant injecting the eval-learned bias into all traffic.
+#   * ns_degree / shared_ip_count / cert_reuse_partner_count — tracker-context
+#     graph counts. Eval p95 = 10 / 12 / 0; live p95 = 90 / 956 / 11. The head
+#     learned "any cert reuse -> anomaly" from a context where reuse was ~never
+#     observed, then scored normal cloud platforms (amazon.com s_infra_sup
+#     0.997) as extreme anomalies. Same population-scale argument that already
+#     excludes graph_component_size / asn_domain_count (measure_fusion) and
+#     run-global stats (feature_contract, Model B): a frozen supervised head
+#     cannot self-calibrate the way Model B does, so these cannot ship.
+#
+# All of them REMAIN in Model B (self-calibrated within the live population)
+# and in measure_fusion's frozen §4 headroom measurement. What ships is the
+# certificate-profile head: issuer_is_letsencrypt, validity_days,
+# wildcard_present.
+_INFRA_DEPLOY_EXCLUDE = {
+    "hours_since_issuance",
+    "ns_degree", "shared_ip_count", "cert_reuse_partner_count",
+}
+INFRA_DEPLOY_FEATURES = [f for f in INFRA_SUP_FEATURES if f not in _INFRA_DEPLOY_EXCLUDE]
+
 
 def oof_head(Xc, Xh, yc, seed, folds=5):
     """Leakage-safe stacking head (same protocol as measure_fusion):
@@ -158,7 +185,7 @@ def main() -> None:
     op_mask = (source[ho_i] == "openphish") | (y_ho == 0)
 
     # infra head (identical inputs/protocol to measure_fusion §4)
-    Xinf = infra_transform(df[INFRA_SUP_FEATURES].apply(pd.to_numeric, errors="coerce"))
+    Xinf = infra_transform(df[INFRA_DEPLOY_FEATURES].apply(pd.to_numeric, errors="coerce"))
     med_inf = Xinf.iloc[cal_i].median()
     cal_inf_oof, ho_inf, _ = oof_head(Xinf.iloc[cal_i].fillna(med_inf),
                                       Xinf.iloc[ho_i].fillna(med_inf), y_cal, args.seed)
@@ -266,7 +293,7 @@ def main() -> None:
             thr_full = best_f1_threshold(y, meta.predict_proba(Sfull)[:, 1])
             joblib.dump({
                 "signals": list(Sfull.columns),
-                "infra_features": INFRA_SUP_FEATURES,
+                "infra_features": INFRA_DEPLOY_FEATURES,
                 "enrich_features": ENRICH_FEATURES,
                 "infra_impute_median": med_inf_full.to_dict(),
                 "enrich_impute_median": med_enr_full.to_dict(),

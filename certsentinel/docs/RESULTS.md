@@ -30,11 +30,11 @@ sophisticated architectures collapse to the level of a length ruler: honest
 
 **Part 2 — honest detection capacity exists, but it is not in the string.** The
 signal that survives holding the confounds constant lives in registration and
-infrastructure *evidence* — domain age, ASN/hosting reputation, certificate
-profile, and shared-infrastructure graph structure. Fusing those with the string
-signals lifts within-TLD AUC from 0.566 to **0.737** and pooled ROC from 0.704
-to **0.818** (§4b), and the gain *survives holding TLD constant*, so it is real
-evidence-based separation rather than confound echo. The practical reading:
+infrastructure *evidence* — domain age, registrar/ASN reputation, and
+certificate profile. Fusing those with the string signals lifts within-TLD AUC
+from 0.566 to **0.700** and pooled ROC from 0.704 to **0.804** (§4b,
+transfer-safe feature set), and the gain *survives holding TLD constant*, so it
+is real evidence-based separation rather than confound echo. The practical reading:
 character-level phishing detection was never going to work alone; the discipline
 of honest evaluation is what makes it possible to say *where* the detectable
 signal actually is.
@@ -137,35 +137,70 @@ cert/graph features as a 4th signal:
 
 ### 4b. The deployed multimodal stack (`ml/measure_deployment_stack.py`, 2026-07-15)
 
-The headroom was cashed in: a 5-signal stack (3 base signals + the supervised
-infra head + an **enrichment/freshness head** over `domain_age_hours`,
-registrar/country risk, IP count, and curated ASN reputation — signals the live
-collector already computed but no model consumed) is now measured and shipped
-(`data/models/deployment_stack.joblib`), driving `final_score_v2` in
-`ml/predict_live.py` / `ml/score_live_stream.py`:
+The headroom was cashed in: a 5-signal stack (3 base signals + a supervised
+infra head + an **enrichment/freshness head** over `domain_age_hours` (+ an
+age-known indicator), registrar/country risk, IP count, and curated ASN
+reputation — signals the live collector already computed but no model
+consumed) is measured and shipped (`data/models/deployment_stack.joblib`),
+driving `final_score_v2` in `ml/predict_live.py` / `ml/score_live_stream.py`.
+
+**Deployment exposed two distribution shifts the eval measurement could not
+see** — found by scoring a real 13,361-registrable live run and diagnosing why
+platform apexes (amazon.com, cloud.microsoft, `*.azure-api.net`) topped the
+alerts at 0.94–0.98:
+
+1. **Issuance-time degeneracy.** `hours_since_issuance` varies on the eval set
+   (median 902 h; phishing 679 h vs benign 951 h → "younger cert =
+   phishing-ward"), but the live scorer reads certs *at issuance* — live median
+   2.1 h for every row — so in deployment the feature is a constant injecting
+   the eval-learned bias into all traffic.
+2. **Population-scale graph counts.** `cert_reuse_partner_count` has eval
+   p95 = 0 vs live p95 = 11 (`shared_ip_count`: 12 vs 956): the head learned
+   "any cert reuse → anomaly" from a context where reuse was never observed,
+   then scored normal cloud platforms (amazon.com s_infra_sup = 0.997) as
+   extreme anomalies. Relatedly, `domain_age_hours` coverage collapses live
+   (73% → 26%; RDAP cannot keep stream rate), so imputed rows must be
+   discountable (hence the age-known indicator).
+
+The shipped head therefore consumes only **per-domain-intrinsic,
+distribution-commensurable features** (certificate profile: issuer, validity,
+wildcard; enrichment with the explicit age-known indicator). Every excluded
+feature remains in Model B, which self-calibrates within the live population.
 
 | stack (held-out) | pooled ROC | **within-TLD macro** | OpenPhish-only | PR-AUC |
 |---|---|---|---|---|
 | 3-signal (string-only fusion) | 0.704 | 0.566 | 0.807 | 0.404 |
-| 4-signal (+infra head) | 0.772 | 0.662 | 0.851 | 0.537 |
-| **5-signal (+enrichment)** | **0.818** | **0.737** | **0.910** | 0.576 |
+| 4-signal (+cert-profile head) | 0.737 | 0.614 | 0.819 | 0.399 |
+| **5-signal (+enrichment), transfer-safe** | **0.804** | **0.700** | **0.914** | 0.511 |
+| (5-signal incl. non-transferable features) | (0.825) | (0.733) | (0.927) | (0.606) |
 
-Both step-ups are significant (paired Δ 4v3 +0.068 [CI +0.048, +0.087];
-5v4 +0.046 [CI +0.030, +0.063]). Seed variance (5 seeds): pooled 0.815 ± 0.010,
-within-TLD 0.733 ± 0.017. **The within-TLD gain (0.566 → 0.737) is the point:
-the improvement survives holding TLD constant, so it is real evidence-based
-detection (registration age, hosting shape, cert profile), not confound echo.**
-This *strengthens* the thesis rather than contradicting it: the string alone
-was never enough (§1–§3, §5); context signals are where honest detection
-capacity actually lives. Enrichment single-feature AUCs are reported for
-transparency (age 0.746 at 72.6% coverage; the rest ≤ 0.554).
+Both step-ups significant (paired Δ 4v3 +0.033 [CI +0.020, +0.046]; 5v4 +0.068
+[CI +0.049, +0.087]). Seed variance (5 seeds): pooled 0.799 ± 0.009, within-TLD
+0.701 ± 0.014. The bracketed row is what the stack scores when allowed to keep
+the non-transferable features — ~0.03 within-TLD of *apparent* accuracy that is
+actually deployment-context leakage, reported to show the honest cost of
+transfer-safety. **The within-TLD gain (0.566 → 0.700) survives holding TLD
+constant AND survives the transfer-safety pruning, so it is real evidence-based
+detection (registration age, registrar/ASN reputation, cert profile), not
+confound echo.** This *strengthens* the thesis: the string alone was never
+enough (§1–§3, §5); context signals are where honest detection capacity lives.
+Enrichment single-feature AUCs are reported for transparency (age 0.746 at
+72.6% coverage; the rest ≤ 0.61).
 
-**Caveats (stored in the artifact):** the heads are trained on the
-aliveness-matched eval set — in-distribution by construction; and live benign
-CT traffic skews newer than the eval benign pool, so live discrimination from
-the age feature will be lower than measured and the alert threshold requires
-live calibration. Live validation (alert labeling on a post-fix collection) is
-the §7 re-quote task.
+**Counterfactual validation on the live run** (same 13,361 registrables,
+re-scored offline with the recorded base signals): every platform apex fell
+out of the alert set (amazon.com 0.96 → 0.24; temporary.site 0.92 → 0.06)
+while phish-style alerts got hotter (bramej-*.shop 0.92–0.94 → 0.97); alert
+volume 376 → 317. The two shifts and their fix are themselves a finding:
+*in-distribution headroom does not transfer until the feature set is audited
+against the deployment distribution.*
+
+**Caveats (stored in the artifact):** the heads remain in-distribution by
+construction (trained on the aliveness-matched eval set); live benign CT
+traffic skews newer than eval benign, so age discrimination is weaker live and
+the alert threshold requires live calibration. VT-labeling of the corrected
+alert set is the remaining §7 task (only 67/317 of the corrected alerts are in
+the existing VT cache).
 
 ## 5. Failure modes are the confound  (`ml/failure_analysis.py`) — capstone
 

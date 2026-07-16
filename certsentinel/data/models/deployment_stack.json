@@ -7,79 +7,79 @@
     "s_enrich"
   ],
   "meta_weights": {
-    "lexical_score": 1.7902,
-    "p_lex": 1.9056,
-    "s_infra": -0.2816,
-    "s_infra_sup": 5.6726,
-    "s_enrich": 4.6488
+    "lexical_score": 2.6685,
+    "p_lex": 1.1452,
+    "s_infra": 0.6394,
+    "s_infra_sup": 4.0796,
+    "s_enrich": 5.4705
   },
-  "meta_intercept": -5.1848,
-  "threshold_max_f1": 0.2346,
+  "meta_intercept": -5.6179,
+  "threshold_max_f1": 0.3225,
   "measured": {
     "stack5_heldout": {
-      "roc_auc": 0.8180465191932336,
-      "pr_auc": 0.5763524909431499,
-      "f1": 0.5535465924895688,
-      "precision_at_base_rate": 0.06646266382507851,
+      "roc_auc": 0.804409292995012,
+      "pr_auc": 0.5111805670744632,
+      "f1": 0.5138339920948617,
+      "precision_at_base_rate": 0.052628684389828075,
       "n": 2468,
       "n_pos": 348,
       "roc_auc_ci95": [
-        0.7901,
-        0.8443,
-        0.0541
+        0.7769,
+        0.8312,
+        0.0543
       ],
       "pr_auc_ci95": [
-        0.5316,
-        0.6211,
-        0.0895
+        0.4624,
+        0.5665,
+        0.1041
       ]
     },
     "stack5_within_tld": {
-      "macro_auc": 0.7372,
+      "macro_auc": 0.6996,
       "n_tlds": 5,
       "n_rows_covered": 1317,
-      "unweighted_mean": 0.7603
+      "unweighted_mean": 0.7117
     },
     "seed_variance": {
       "runs": [
         {
           "seed": 42,
-          "pooled": 0.818,
-          "within_tld": 0.7372,
-          "pr": 0.5764
+          "pooled": 0.8044,
+          "within_tld": 0.6996,
+          "pr": 0.5112
         },
         {
           "seed": 43,
-          "pooled": 0.8251,
-          "within_tld": 0.7582,
-          "pr": 0.5793
+          "pooled": 0.8086,
+          "within_tld": 0.7197,
+          "pr": 0.4975
         },
         {
           "seed": 44,
-          "pooled": 0.8008,
-          "within_tld": 0.7245,
-          "pr": 0.5496
+          "pooled": 0.7881,
+          "within_tld": 0.6962,
+          "pr": 0.4771
         },
         {
           "seed": 45,
-          "pooled": 0.8224,
-          "within_tld": 0.7308,
-          "pr": 0.5815
+          "pooled": 0.8043,
+          "within_tld": 0.7065,
+          "pr": 0.5123
         },
         {
           "seed": 46,
-          "pooled": 0.8089,
-          "within_tld": 0.7116,
-          "pr": 0.565
+          "pooled": 0.7916,
+          "within_tld": 0.683,
+          "pr": 0.4861
         }
       ],
       "pooled": {
-        "mean": 0.815,
-        "std": 0.0101
+        "mean": 0.7994,
+        "std": 0.009
       },
       "within_tld": {
-        "mean": 0.7325,
-        "std": 0.0172
+        "mean": 0.701,
+        "std": 0.0135
       }
     }
   },
