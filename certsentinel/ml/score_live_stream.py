@@ -132,8 +132,18 @@ def main() -> None:
     from ml.predict_live import _load_deployment_stack
     _stack = _load_deployment_stack()
     if _stack is not None:
-        print(f"  stack     : 5-signal multimodal (final_score_v2 drives alerts; "
-              f"measured within-TLD 0.737 vs 0.566 3-signal)")
+        # read the measured within-TLD number from the artifact's JSON sidecar
+        # so the banner can never drift from the shipped model (was hardcoded)
+        _wtld = None
+        try:
+            _side = os.path.join(_ROOT, "data", "models", "deployment_stack.json")
+            with open(_side, encoding="utf-8") as _fh:
+                _wtld = json.load(_fh)["measured"]["stack5_within_tld"]["macro_auc"]
+        except Exception:
+            _wtld = None
+        _n = f"measured within-TLD {_wtld:.3f} vs 0.566 3-signal" if _wtld else \
+             "final_score_v2 (transfer-safe cert-profile + enrichment heads)"
+        print(f"  stack     : 5-signal multimodal (final_score_v2 drives alerts; {_n})")
     else:
         print(f"  stack     : 3-signal only (no deployment_stack artifact)")
     print(f"  interval  : {args.interval:.0f}s   alert >= {args.alert_threshold}")
