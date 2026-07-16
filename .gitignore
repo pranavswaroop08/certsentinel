@@ -11,3 +11,14 @@ certsentinel/data/models/*
 # generated dashboard (regenerate with dashboard/build_dashboard.py)
 certsentinel/dashboard/dashboard.html
 dashboard/dashboard.html
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.bbl
+paper/*.blg
+paper/*.pdf
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz

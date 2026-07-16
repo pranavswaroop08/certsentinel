@@ -1,0 +1,109 @@
+% =============================================================================
+% refs.bib — CITATION SLOTS, NOT REAL REFERENCES.
+%
+% Every entry below is a PLACEHOLDER describing the claim it must support.
+% They are intentionally malformed-as-references so that a placeholder can
+% never be mistaken for a real citation in a compiled PDF: each `title` states
+% the requirement instead of a paper name.
+%
+% Replace each with a real BibTeX entry for a paper you have actually read.
+% Delete any slot the final argument does not need.
+%
+% Suggested starting points (verify everything yourself — do not cite from
+% memory, and do not cite anything you have not read):
+%   - RFC 6962 for Certificate Transparency (this one is easy to verify).
+%   - Arp et al., "Dos and Don'ts of Machine Learning in Computer Security"
+%     (USENIX Security) — closest prior work on ML-in-security methodology.
+%   - Pendlebury et al., "TESSERACT" (USENIX Security) — temporal/spatial bias.
+%   - Axelsson, "The Base-Rate Fallacy and the Difficulty of Intrusion
+%     Detection" (ACM TISSEC) — for §7's base-rate bound.
+%   - Geirhos et al., "Shortcut Learning in Deep Neural Networks" — the
+%     general framing our confound result instantiates.
+%   - Le et al., "URLNet" — the CNN baseline we reimplement.
+% =============================================================================
+
+@misc{TODO:survey-phishing-detection,
+  title = {SLOT: a survey / representative sample of reported phishing-detection
+           accuracy, to substantiate the Introduction's claim that AUC > 0.95 is
+           commonly reported},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:urlnet,
+  title = {SLOT: URLNet (Le et al.) -- the character-level CNN we reimplement as
+           the architecture baseline in Section 5},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:phishbert,
+  title = {SLOT: a transformer-based phishing/URL detector (PhishBERT / URLBERT
+           or similar) reporting high accuracy on a conventionally-built corpus},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:lexical-features,
+  title = {SLOT: classic lexical-feature phishing detection, to establish the
+           feature family our Model A represents},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:rfc6962,
+  title = {SLOT: RFC 6962, Certificate Transparency (Laurie, Langley, Kasper).
+           Cited for the log/get-entries API and the at-issuance visibility that
+           Sections 3 and 8 rest on},
+  note  = {REPLACE ME -- easiest slot to fill correctly}
+}
+
+@misc{TODO:ct-abuse-mining,
+  title = {SLOT: prior work mining CT logs for abuse/phishing, to position our
+           contribution and to distinguish at-issuance scoring},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:certificate-phishing,
+  title = {SLOT: work on certificate issuance patterns of phishing
+           infrastructure (e.g. free-CA adoption), supporting the
+           certificate-profile head in Section 6},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:shortcut-learning,
+  title = {SLOT: Geirhos et al., Shortcut Learning in Deep Neural Networks --
+           the general phenomenon our confound result instantiates for this task},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:clever-hans,
+  title = {SLOT: a Clever-Hans / spurious-correlation exemplar, if the
+           Introduction needs a second framing citation},
+  note  = {REPLACE ME -- optional; drop if space is tight}
+}
+
+@misc{TODO:dos-and-donts-security-ml,
+  title = {SLOT: Arp et al., Dos and Don'ts of Machine Learning in Computer
+           Security. CLOSEST PRIOR WORK -- must be cited AND distinguished:
+           they establish sampling bias as a pitfall; we quantify it for this
+           task and show where the surviving signal is},
+  note  = {REPLACE ME -- do not ship without this one}
+}
+
+@misc{TODO:tesseract-temporal-bias,
+  title = {SLOT: Pendlebury et al., TESSERACT -- temporal/spatial bias in
+           security ML. Cited in Related Work and in Limitations (we do not
+           characterise temporal drift)},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:base-rate-fallacy,
+  title = {SLOT: Axelsson, The Base-Rate Fallacy and the Difficulty of
+           Intrusion Detection. Supports the base-rate-corrected precision in
+           Section 3 and the precision ceiling argument in Section 8},
+  note  = {REPLACE ME}
+}
+
+@misc{TODO:dataset-shift-general,
+  title = {SLOT: dataset shift / distribution shift reference, to frame the
+           deployment-transfer audit in Section 7 as an instance of a known
+           phenomenon rather than a novel discovery},
+  note  = {REPLACE ME}
+}
