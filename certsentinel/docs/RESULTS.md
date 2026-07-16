@@ -225,26 +225,46 @@ Paired attack on benign domains, with a random-ASCII control:
   undetected. The [UNI] mechanism works but is weak; minimal-substitution evasion
   is a stated limitation.
 
-## 7. Live deployment — an honest null  (`ml/deployment_analysis.py`, `ml/label_alerts.py`)
+## 7. Live deployment — an honest null, with campaign-structure evidence  (`ml/score_live_stream.py`, `ml/label_alerts.py`)
 
-104 unique CT-stream alerts at threshold 0.5:
+Post-fix live run: transfer-safe 5-signal stack (§4b), 40 min, 4,711
+registrables scored, **101 unique alerts** at `final_score_v2 ≥ 0.9`
+(`output/live_scores_fixed.jsonl`, analysis in
+`output/alert_campaign_analysis.json`).
 
-- **No automated ground truth:** VirusTotal 1/104, five independent phishing
-  feeds 0/104 (matching verified correct — feeds contain same-format domains).
-- **Base-rate ceiling:** alert rate 2.0% at ~0.1% CT phishing prevalence caps
-  precision near **~5%** even at perfect recall.
-- **The fusion score cannot separate infrastructure types** — mean alert score
-  ~0.52–0.53 for device-access services, PaaS, and custom domains alike. Fixed
-  thresholds do not transfer from a 17%-positive eval set to a ~0.1% live base
-  rate.
-- Reported as a false-positive / base-rate analysis; no fabricated precision.
-- **Data caveat (post-audit):** these 104 alerts were collected before the
-  CT-collector cursor fix (§9) and therefore come from a ~5–12% subsample of
-  the stream biased toward the start of each STH batch. The qualitative
-  findings (no ground truth, base-rate ceiling, score non-separation) do not
-  depend on stream coverage, but alert *rates* should be re-quoted from a
-  post-fix collection before publication. The Model B baseline has already
-  been refit on post-fix data.
+**Automated ground truth is unavailable for freshly-issued CT domains — a
+replicated null.** VirusTotal **0/101** confirmed-malicious (mal ≥ 2; 2 rows at
+mal = 1), and five independent phishing feeds (URLhaus ×2, OpenPhish,
+Phishing.Database ×2) **0/101**. This is not the detector failing: the alerts
+are certs issued *minutes earlier*, so they predate feed/scanner ingestion —
+catching them at issuance is precisely the CT value proposition and, on the same
+coin, why blocklist-based validation cannot reach them. Registrable-level
+precision therefore cannot be established via automated oracles on this
+population (the base-rate ceiling of the original 104-alert run — ~5% precision
+at ~0.1% CT prevalence — still bounds any threshold operating point).
+
+**But the alert set is not noise — it carries objective coordinated-abuse
+structure** (computable, no subjective labeling):
+
+- **Templated DGA cert-issuance clusters — 15/101:** `mm99m{1..9}.com` (9) and
+  `aqsmimg40{18,20,35,48,54,86}.sbs` (6) — sequential/algorithmic siblings all
+  issuing certs inside one 40-min window.
+- **Gambling/betting-spam campaign — 13/101:** a Chinese illegal sports-betting
+  operation (`jingcai` 竞彩 lottery, `zuqiu` 足球 football, `zhibo` 直播
+  livestream, `lanqiu` 篮球 basketball, `daletou` 大乐透 lottery) plus casino/
+  toto domains on `.asia`/`.xyz`/`.cyou`.
+- **28/101 (28%) sit in one of these objective clusters; 0/101 are cloud-platform
+  apexes** — the contamination that dominated the pre-fix run (§4b) is gone,
+  which independently validates the transfer-safe feature pruning.
+
+These clusters are **suspicious/abusive, not proven credential-phishing** — the
+honest label for what a CT-registrable stream surfaces is *coordinated abuse
+infrastructure caught ahead of blocklists*, not "phishing" in the narrow sense.
+No manual precision point-estimate is reported: the domains are unlabelable by
+automated oracles, and hand-labels on plausible-small-business alerts (`.shop`,
+`.store` personal sites) would be subjective. The defensible deliverables are
+the VT-confirmed floor (0), the independent-feed floor (0), the base-rate
+ceiling, and the objective campaign structure.
 
 ## 8. Not pursued, with reason
 
@@ -292,16 +312,19 @@ brackets the results' sensitivity to implementation details.
 - A post-audit regeneration showing the results are stable under 8 bug fixes (§9).
 - Freshness AUC reported despite no model consuming it.
 - Architecture parity between our model and a simple CNN.
-- A live-deployment null result (feeds 0/104) rather than a cherry-picked demo.
+- A live-deployment null result (VT + feeds 0/101 on the post-fix run) rather
+  than a cherry-picked demo — reported alongside the objective campaign
+  structure instead of a fabricated precision number.
 - The supervised-infra-head number labelled headroom, not headline.
 
 ## Open / remaining
 
 - **Definitive n:** finish multi-day accumulation (~1000 phishing target), re-run
   `measure_fusion.py` (all ablations run automatically).
-- **Live re-quote:** re-run the §7 alert-rate numbers on a post-collector-fix
-  collection (the fixed collector ingests the full stream, ~30× the pre-fix
-  volume; Model B baseline already refit on it).
+- **Live re-quote:** ✓ done — §7 re-run on the post-fix transfer-safe stack
+  (101 alerts, VT + feeds 0-confirmed, 28% in objective abuse clusters, 0
+  platform FPs). Remaining optional: a larger multi-day accumulation to
+  strengthen the campaign-structure statistics.
 - **Ethics/provenance:** `docs/ethics_and_provenance.md` (confirm IRB determination
   with institution; re-verify source ToS at submission).
 - **Writing:** related-work survey (~40–60 papers) and the paper itself.

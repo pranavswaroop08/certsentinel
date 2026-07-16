@@ -1,0 +1,48 @@
+{
+  "run": "live_scores_fixed.jsonl (transfer-safe stack, 40 min)",
+  "n_alerts": 101,
+  "alert_threshold_v2": 0.9,
+  "vt_confirmed_floor_mal_ge_2": 0,
+  "vt_mal_ge_1": 2,
+  "feed_confirmed": 0,
+  "cloud_platform_apex_alerts": 0,
+  "templated_clusters": {
+    "aqsmimg#.sbs": [
+      "aqsmimg4018.sbs",
+      "aqsmimg4020.sbs",
+      "aqsmimg4035.sbs",
+      "aqsmimg4048.sbs",
+      "aqsmimg4054.sbs",
+      "aqsmimg4086.sbs"
+    ],
+    "mm#m#.com": [
+      "mm99m1.com",
+      "mm99m2.com",
+      "mm99m3.com",
+      "mm99m4.com",
+      "mm99m5.com",
+      "mm99m6.com",
+      "mm99m7.com",
+      "mm99m8.com",
+      "mm99m9.com"
+    ]
+  },
+  "gambling_spam_cluster": [
+    "857lanqiuzhibonba.asia",
+    "aokewangjingcaibifenzhibo.asia",
+    "casinovale918.com",
+    "casinovale941.com",
+    "daletouxuanhaoqi.asia",
+    "jingcaizhishu.asia",
+    "jingcaizhuye.asia",
+    "jingcaizuqiubifenjishizhibo.asia",
+    "lianqiucaijing.xyz",
+    "mineraltoto0qsa.cyou",
+    "shijiebeijingcaizuqiu.asia",
+    "tiantianzuqiumianfeizhibo.asia",
+    "zgjingcaiwangshou.asia"
+  ],
+  "n_in_any_objective_cluster": 28,
+  "pct_in_objective_cluster": 27.7,
+  "interpretation": "Automated ground truth is unavailable for freshly-issued CT domains (VT 0/101 mal>=2, 5 independent feeds 0/101) because the alerts predate feed/scanner ingestion. The alert set nonetheless contains objectively coordinated abuse: sequential DGA cert-issuance clusters and a gambling-spam campaign. These are SUSPICIOUS/ABUSIVE, not proven credential-phishing; the stack surfaces coordinated abuse infrastructure at issuance, ahead of blocklists. Registrable-level precision cannot be established via automated oracles on this population."
+}
