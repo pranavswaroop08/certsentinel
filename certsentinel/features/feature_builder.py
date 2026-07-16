@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import os
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -91,17 +90,14 @@ _SUBSTITUTIONS: list[tuple[str, str]] = [
 # ---------------------------------------------------------------------------
 # Unicode confusable detection
 # ---------------------------------------------------------------------------
-
-def _has_homograph(domain: str) -> bool:
-    """Detect IDN homograph: non-ASCII chars that look like ASCII."""
-    for ch in domain:
-        if ord(ch) > 127:
-            name = unicodedata.name(ch, "")
-            # Cyrillic, Greek, Armenian chars that confuse visually
-            if any(script in name for script in
-                   ["CYRILLIC", "GREEK", "ARMENIAN", "LATIN SMALL LETTER"]):
-                return True
-    return False
+# NOTE: a `_has_homograph()` helper lived here but was never wired into any
+# feature (dead since the FeatureVector schema settled), and its script test
+# included "LATIN SMALL LETTER", which matches every accented Latin character
+# (é, ü, ñ) — it would have fired on ordinary non-English domains. Unicode
+# homograph signal is carried instead by the char-transformer's [UNI] token
+# (models/tokenizer.py), which is evaluated in RESULTS.md §6, and by the
+# ASCII-shape confusables in `homograph_confusable_count` below. Removed
+# 2026-07-16; do not reintroduce without an evaluation.
 
 # ---------------------------------------------------------------------------
 # Feature dataclass

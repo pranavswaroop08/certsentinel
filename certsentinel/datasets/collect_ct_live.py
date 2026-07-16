@@ -172,6 +172,37 @@ kept             = 0
 _seen_domains    = {}  # domain -> last_seen_timestamp
 _seen_lock       = threading.Lock()
 
+SEEN_TTL         = 86400.0    # re-emit a domain if unseen for this long
+_SEEN_PRUNE_EVERY = 3600.0    # sweep expired dedup entries at most hourly
+_last_seen_prune = 0.0
+
+
+def _prune_seen(now_ts: float) -> int:
+    """Drop dedup entries older than SEEN_TTL. Caller must hold _seen_lock.
+
+    Behavior-preserving: an entry past the TTL can never suppress an emit (the
+    `now - last_seen < SEEN_TTL` test already lets it through and overwrites
+    it), so removing it changes nothing except memory. Without this the dict
+    grew one entry per unique domain forever — at ~37 domains/sec a multi-day
+    accumulation reaches millions of entries.
+
+    NOTE: the RuntimeTracker maps (cert/ip/ns/asn -> domains, union-find) are
+    deliberately NOT pruned here. They are cumulative-within-run BY DESIGN —
+    that population-scale property is exactly what the graph features encode
+    (and why those features are excluded from the shipped stack; see
+    ml/measure_deployment_stack.py). Evicting from them would silently change
+    Model B's inputs mid-run. For very long collections, restart the collector
+    to reset the graph context rather than expiring it underneath the model.
+    """
+    global _last_seen_prune
+    if now_ts - _last_seen_prune < _SEEN_PRUNE_EVERY:
+        return 0
+    _last_seen_prune = now_ts
+    stale = [d for d, t in _seen_domains.items() if now_ts - t >= SEEN_TTL]
+    for d in stale:
+        del _seen_domains[d]
+    return len(stale)
+
 # ── SUBSCRIBERS ───────────────────────────────────────────────────────────
 # In-process consumers of live feature rows (e.g. ml/score_live_stream.py):
 # each callable receives the feat_dict right after it is written to CSV.
@@ -512,7 +543,11 @@ class LiveCert:
 
 def emit(domain: str, log_name: str, log_source: str, ts: str, meta: dict):
     global total
-    total += 1
+    # `total += 1` is a read-modify-write; six poll threads racing on it lose
+    # updates, so the final "Collected: N" summary under-reported. The other
+    # counters already use stats_lock — use it here too.
+    with stats_lock:
+        total += 1
 
     row = {
         "timestamp":        ts,
@@ -659,8 +694,9 @@ def process_entries(entries: list, log_name: str, log_source: str):
         # Now emit features for each domain (if not seen in the last 24 hours)
         for domain in result["domains"]:
             with _seen_lock:
+                _prune_seen(now_ts)          # hourly sweep; no-op in between
                 last_seen = _seen_domains.get(domain, 0.0)
-                if now_ts - last_seen < 86400:
+                if now_ts - last_seen < SEEN_TTL:
                     continue
                 _seen_domains[domain] = now_ts
 

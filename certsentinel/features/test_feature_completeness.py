@@ -15,7 +15,7 @@ from features.enrichment import EnrichmentProvider
 from datetime import datetime, timezone
 
 
-class TestCert:
+class FakeCert:
     """Test certificate object."""
     def __init__(self):
         self.issuer_cn = "Let's Encrypt Authority X3"
@@ -71,7 +71,7 @@ def test_feature_completeness():
     tracker.record_asn("another-domain.net", 15169)
 
     # Build features
-    test_cert = TestCert()
+    test_cert = FakeCert()
     fv = build_features(
         domain=test_domain,
         parsed_cert=test_cert,
@@ -176,9 +176,15 @@ def test_feature_completeness():
         print(f"  {feat:<30} = {val}")
     print(f"  ... ({len(feature_dict) - 10} more features)")
 
-    return len(missing) == 0
+    # pytest treats a returned value as an error (the test must assert); the
+    # missing-feature list is the actual contract being checked.
+    assert not missing, f"FeatureVector fields absent from the built vector: {missing}"
 
 
 if __name__ == "__main__":
-    success = test_feature_completeness()
-    sys.exit(0 if success else 1)
+    try:
+        test_feature_completeness()
+    except AssertionError as exc:
+        print(f"[FAIL] {exc}")
+        sys.exit(1)
+    sys.exit(0)

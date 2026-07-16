@@ -65,6 +65,7 @@ def score_domain(
     domain: str,
     model: CharTransformer,
     device: torch.device,
+    threshold: float = DEFAULT_THRESHOLD,
 ) -> dict:
     """
     Score a single domain string.
@@ -101,7 +102,7 @@ def score_domain(
         "domain":        domain,
         "lexical_score": round(lexical_score, 4),
         "char_emb":      char_emb,             # np.ndarray (64,) for downstream stages
-        "prediction":    "PHISHING" if lexical_score >= DEFAULT_THRESHOLD else "BENIGN",
+        "prediction":    "PHISHING" if lexical_score >= threshold else "BENIGN",
     }
 
 
@@ -109,6 +110,7 @@ def score_batch(
     domains: list[str],
     model: CharTransformer,
     device: torch.device,
+    threshold: float = DEFAULT_THRESHOLD,
 ) -> list[dict]:
     """
     Score a batch of domain strings efficiently.
@@ -141,7 +143,7 @@ def score_batch(
             "domain":        domain,
             "lexical_score": round(float(scores[i]), 4),
             "char_emb":      embs[i],
-            "prediction":    "PHISHING" if scores[i] >= DEFAULT_THRESHOLD else "BENIGN",
+            "prediction":    "PHISHING" if scores[i] >= threshold else "BENIGN",
         })
 
     return results
@@ -167,7 +169,7 @@ def main():
     model, device = load_model(args.checkpoint)
     print(f"Device: {device}\n")
 
-    result = score_domain(args.domain, model, device)
+    result = score_domain(args.domain, model, device, threshold=args.threshold)
 
     print(f"Domain          : {result['domain']}")
     print(f"Lexical Score   : {result['lexical_score']}")
